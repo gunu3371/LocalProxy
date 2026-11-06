@@ -1,0 +1,16 @@
+.tools/
+.build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+Config/Local.xcconfig
+engine/build/
+.build-engine.log
+.DS_Store
+.impeccable/
+dist/
+*.ipa
+*.mobileprovision
+*.p12
+*.p8
+*.key

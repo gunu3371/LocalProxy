@@ -1,0 +1,130 @@
+import Foundation
+import Security
+import Darwin
+
+struct ServerConfiguration: Codable {
+    var HistoryPath: String? = nil
+    var EgressInterface: String = ""
+    var PrivateKey: String
+    var PeerPublicKey: String? = nil
+    var Peers: [ServerPeer]? = nil
+    var WireGuardPort = 51820
+    var SOCKSPort = 9876
+    var EnableWireGuard: Bool? = nil
+    var EnableSOCKS: Bool? = nil
+}
+struct KeyPair: Codable {
+    var `private`: String
+    var `public`: String
+}
+struct ServerPeer: Codable {
+    var PublicKey: String
+    var IPv4: String
+    var IPv6: String
+}
+struct WireGuardClient: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var keys: KeyPair
+    var slot: Int
+    var enabled = true
+    var ipv4: String { "10.77.0.\(slot)" }
+    var ipv6: String { "fd77::" + String(slot, radix: 16) }
+}
+struct ClientStore: Codable {
+    var server: KeyPair
+    var clients: [WireGuardClient]
+}
+enum Engine {
+    static let group = "group.local.localproxy"
+    static func string(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
+        guard let pointer else { return "" }; defer { LPFree(pointer) }
+        return String(cString: pointer)
+    }
+    static func keys() throws -> KeyPair {
+        try JSONDecoder().decode(KeyPair.self, from: Data(string(LPKeys()).utf8))
+    }
+    static func start(_ config: ServerConfiguration) throws {
+        var config = config
+        config.HistoryPath = try trafficPath()
+        let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
+        let error = json.withCString { string(LPStart($0)) }
+        if !error.isEmpty { throw NSError(domain: "LocalProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+    }
+    static func configure(_ config: ServerConfiguration) throws {
+        var config = config
+        config.HistoryPath = try trafficPath()
+        let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
+        let error = json.withCString { string(LPConfigure($0)) }
+        if !error.isEmpty { throw NSError(domain: "LocalProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+    }
+    static func trafficPath() throws -> String {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Traffic", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("wireguard-history.json").path
+    }
+    static func trafficHistory() throws -> [TrafficHistoryRecord] {
+        let path = try trafficPath()
+        let raw = path.withCString { string(LPTraffic($0)) }
+        return try JSONDecoder().decode([TrafficHistoryRecord].self, from: Data(raw.utf8))
+    }
+    static func status() -> String { string(LPStatus()) }
+    static func cellularInterface() -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return nil }; defer { freeifaddrs(head) }
+        var p = head
+        while let item = p {
+            defer { p = item.pointee.ifa_next }
+            let name = String(cString: item.pointee.ifa_name)
+            if name.hasPrefix("pdp_ip"), (item.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
+               let address = item.pointee.ifa_addr,
+               address.pointee.sa_family == UInt8(AF_INET) || address.pointee.sa_family == UInt8(AF_INET6) { return name }
+        }
+        return nil
+    }
+    static func addresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return [] }; defer { freeifaddrs(head) }
+        var result: [String] = []; var p = head
+        while let item = p {
+            defer { p = item.pointee.ifa_next }
+            guard let addr = item.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: item.pointee.ifa_name)
+            guard !name.hasPrefix("pdp_ip"), !name.hasPrefix("utun"), name != "lo0" else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                result.append("\(name) · \(String(cString: host))")
+            }
+        }
+        return result
+    }
+}
+enum KeyStore {
+    static func save(_ value: Data, account: String) throws {
+        #if targetEnvironment(simulator)
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try value.write(to: url.appendingPathComponent(account), options: .atomic)
+        return
+        #else
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "LocalProxy", kSecAttrAccount as String: account]
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(updated)) }
+        var item = query; item[kSecValueData as String] = value
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let code = SecItemAdd(item as CFDictionary, nil)
+        guard code == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(code)) }
+        #endif
+    }
+    static func load(account: String) -> Data? {
+        #if targetEnvironment(simulator)
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return try? Data(contentsOf: url.appendingPathComponent(account))
+        #else
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "LocalProxy", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?; guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+        #endif
+    }
+}

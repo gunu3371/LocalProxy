@@ -1,0 +1,6 @@
+LP_BUNDLE_ID = local.localproxy
+// Create Config/Local.xcconfig with DEVELOPMENT_TEAM and a unique LP_BUNDLE_ID for device signing.
+#include? "Local.xcconfig"
+
+ARCHS = arm64
+SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug] = DEBUG
