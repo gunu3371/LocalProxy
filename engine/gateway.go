@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -22,27 +23,44 @@ import (
 	"time"
 )
 
+const tunQueueCapacity = 1024
+
 type gateway struct {
-	ep     *channel.Endpoint
-	stack  *stack.Stack
-	events chan tun.Event
-	done   chan struct{}
-	once   sync.Once
+	echo     *echoRelay
+	ep       *channel.Endpoint
+	stack    *stack.Stack
+	profiler *latencyProfiler
+	events   chan tun.Event
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     <-chan struct{}
+	mtu      int
+	once     sync.Once
+	workerMu sync.Mutex
+	workers  sync.WaitGroup
+	packetMu sync.RWMutex
 }
 
-func newGateway(s *service) (*gateway, error) {
-	g := &gateway{ep: channel.New(256, 1280, ""), events: make(chan tun.Event, 1), done: make(chan struct{})}
-	g.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+func newGateway(s *service, mtu int) (*gateway, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	g := &gateway{ep: channel.New(tunQueueCapacity, uint32(mtu), ""), profiler: s.profiler, events: make(chan tun.Event, 1), ctx: ctx, cancel: cancel, done: ctx.Done(), mtu: mtu}
+	g.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolCUBIC, udp.NewProtocol}})
+	maxRTO := tcpip.TCPMaxRTOOption(30 * time.Second)
+	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); e != nil {
+		g.Close()
+		return nil, fmt.Errorf("TCP maximum retransmission timeout: %s", e)
+	}
 	if e := g.stack.CreateNIC(1, g.ep); e != nil {
+		g.Close()
 		return nil, fmt.Errorf("NIC: %s", e)
 	}
 	g.stack.SetPromiscuousMode(1, true)
 	g.stack.SetSpoofing(1, true)
 	g.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
 	tf := tcp.NewForwarder(g.stack, 0, 128, func(r *tcp.ForwarderRequest) {
-		go func() {
+		if !g.run(func() {
 			id := r.ID()
-			remote, e := s.dial("tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			remote, e := s.dialContext(g.ctx, "tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
 			if e != nil {
 				r.Complete(true)
 				logf("TCP: %v", e)
@@ -70,8 +88,12 @@ func newGateway(s *service) (*gateway, error) {
 			}
 			endFlow := s.beginFlow(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)), "TCP")
 			defer endFlow()
-			s.relayMetered(c, remote, s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort))))
-		}()
+			meter, release := s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			defer release()
+			s.relayMetered(c, remote, meter)
+		}) {
+			r.Complete(true)
+		}
 	})
 	g.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tf.HandlePacket)
 	uf := udp.NewForwarder(g.stack, func(r *udp.ForwarderRequest) {
@@ -85,10 +107,13 @@ func newGateway(s *service) (*gateway, error) {
 		if !s.trackKind(c, "wireguard") {
 			return
 		}
-		go func() {
+		if !g.run(func() {
 			defer s.untrack(c)
-			remote, e := s.dial("udp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			remote, e := s.dialContext(g.ctx, "udp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
 			if e != nil {
+				if s.cellularOnly && !errors.Is(e, errNonPublicCellular) {
+					logf("WireGuard UDP: %v", e)
+				}
 				return
 			}
 			if !s.trackKind(remote, "wireguard") {
@@ -103,7 +128,8 @@ func newGateway(s *service) (*gateway, error) {
 			endFlow := s.beginFlow(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)), "UDP")
 			defer endFlow()
 			done := make(chan struct{})
-			meter := s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			meter, release := s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			defer release()
 			copyPackets := func(dst, src net.Conn, upload bool) {
 				pooled := udpBuffers.Get().(*[]byte)
 				defer udpBuffers.Put(pooled)
@@ -130,45 +156,88 @@ func newGateway(s *service) (*gateway, error) {
 			c.Close()
 			remote.Close()
 			<-done
-		}()
+		}) {
+			s.untrack(c)
+		}
 	})
 	g.stack.SetTransportProtocolHandler(udp.ProtocolNumber, uf.HandlePacket)
+	g.echo = newEchoRelay(s, g.emitEcho)
 	g.events <- tun.EventUp
 	return g, nil
 }
 func (g *gateway) File() *os.File           { return nil }
 func (g *gateway) Name() (string, error)    { return "LocalProxy", nil }
-func (g *gateway) MTU() (int, error)        { return 1280, nil }
+func (g *gateway) MTU() (int, error)        { return g.mtu, nil }
 func (g *gateway) BatchSize() int           { return 1 }
 func (g *gateway) Events() <-chan tun.Event { return g.events }
 func (g *gateway) Read(b [][]byte, sizes []int, offset int) (int, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-g.done:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	p := g.ep.ReadContext(ctx)
+	if len(b) == 0 || len(sizes) == 0 || offset < 0 || offset > len(b[0]) {
+		return 0, os.ErrInvalid
+	}
+	sizes[0] = 0
+	p := g.ep.ReadContext(g.ctx)
 	if p == nil {
 		return 0, os.ErrClosed
 	}
 	defer p.DecRef()
-	v := p.ToView()
-	defer v.Release()
-	n, e := v.Read(b[0][offset:])
-	if e != nil && e != io.EOF {
-		return 0, e
+	var t0 time.Time
+	if g.profiler != nil {
+		g.profiler.observeTunQueue(g.ep.NumQueued(), tunQueueCapacity)
+		t0 = time.Now()
+	}
+	dst := b[0][offset:]
+	if len(dst) < p.Size() {
+		return 0, io.ErrShortBuffer
+	}
+	// The views include unused reserved header space. Borrow them only while
+	// holding p's reference, and skip that space before copying packet bytes.
+	views, skip := p.AsViewList()
+	n := 0
+	for v := views.Front(); v != nil; v = v.Next() {
+		src := v.AsSlice()
+		if skip >= len(src) {
+			skip -= len(src)
+			continue
+		}
+		n += copy(dst[n:], src[skip:])
+		skip = 0
 	}
 	sizes[0] = n
+	if g.profiler != nil {
+		g.profiler.recordTunRead(time.Since(t0))
+	}
 	return 1, nil
 }
 func (g *gateway) Write(bs [][]byte, offset int) (int, error) {
+	g.packetMu.RLock()
+	defer g.packetMu.RUnlock()
+	if offset < 0 {
+		return 0, os.ErrInvalid
+	}
+	// Validate the whole batch before injecting any packets.
+	for _, b := range bs {
+		if offset > len(b) {
+			return 0, os.ErrInvalid
+		}
+	}
+	select {
+	case <-g.done:
+		return 0, os.ErrClosed
+	default:
+	}
+	if g.profiler != nil {
+		g.profiler.observeWireGuardRx()
+	}
+	var t0 time.Time
+	if g.profiler != nil {
+		t0 = time.Now()
+	}
 	for _, b := range bs {
 		b = b[offset:]
 		if len(b) == 0 {
+			continue
+		}
+		if g.echo != nil && g.echo.handle(b) {
 			continue
 		}
 		var proto tcpip.NetworkProtocolNumber
@@ -184,9 +253,38 @@ func (g *gateway) Write(bs [][]byte, offset int) (int, error) {
 		g.ep.InjectInbound(proto, p)
 		p.DecRef()
 	}
+	if g.profiler != nil {
+		g.profiler.recordTunWrite(time.Since(t0))
+	}
 	return len(bs), nil
 }
 func (g *gateway) Close() error {
-	g.once.Do(func() { close(g.done); g.stack.Close(); g.ep.Close(); close(g.events) })
+	g.once.Do(func() {
+		g.packetMu.Lock()
+		g.workerMu.Lock()
+		g.cancel()
+		g.workerMu.Unlock()
+		g.packetMu.Unlock()
+		if g.echo != nil {
+			g.echo.close()
+		}
+		g.stack.Close()
+		g.ep.Close()
+		g.workers.Wait()
+		// Wait also removes NICs and releases their routes and endpoint state.
+		g.stack.Wait()
+		close(g.events)
+	})
 	return nil
+}
+
+func (g *gateway) run(f func()) bool {
+	g.workerMu.Lock()
+	defer g.workerMu.Unlock()
+	if g.ctx.Err() != nil {
+		return false
+	}
+	g.workers.Add(1)
+	go func() { defer g.workers.Done(); f() }()
+	return true
 }

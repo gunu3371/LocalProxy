@@ -1,0 +1,208 @@
+//go:build darwin || ios
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+	"golang.zx2c4.com/wireguard/conn"
+)
+
+const (
+	soNetServiceType = 0x1116 // SO_NET_SERVICE_TYPE
+	netServiceTypeVI = 3      // NET_SERVICE_TYPE_VI (Interactive Video: WMM VI, low-latency Wi-Fi)
+)
+
+func newWireGuardBind() conn.Bind {
+	return &appleWireGuardBind{}
+}
+
+type appleEndpoint struct {
+	netip.AddrPort
+}
+
+func (e *appleEndpoint) ClearSrc()           {}
+func (e *appleEndpoint) SrcToString() string { return "" }
+func (e *appleEndpoint) DstToString() string { return e.AddrPort.String() }
+func (e *appleEndpoint) DstToBytes() []byte {
+	b, _ := e.AddrPort.MarshalBinary()
+	return b
+}
+func (e *appleEndpoint) DstIP() netip.Addr { return e.AddrPort.Addr() }
+func (e *appleEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
+
+type appleWireGuardBind struct {
+	mu   sync.Mutex
+	ipv4 *net.UDPConn
+	ipv6 *net.UDPConn
+}
+
+func (b *appleWireGuardBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil {
+		return nil, err
+	}
+	if ap.Addr().Is4In6() {
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	return &appleEndpoint{AddrPort: ap}, nil
+}
+
+func (b *appleWireGuardBind) BatchSize() int { return 1 }
+
+func (b *appleWireGuardBind) SetMark(mark uint32) error { return nil }
+
+func appleUDPListenConfig() net.ListenConfig {
+	return net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var v6Err error
+			if err := c.Control(func(fd uintptr) {
+				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, soNetServiceType, netServiceTypeVI)
+				// Step down from 4MB so iOS kern.ipc.maxsockbuf does not silently reject the whole call.
+				for _, sz := range []int{4 << 20, 2 << 20, 1 << 20, 512 << 10} {
+					if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, sz) == nil {
+						break
+					}
+				}
+				for _, sz := range []int{4 << 20, 2 << 20, 1 << 20, 512 << 10} {
+					if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, sz) == nil {
+						break
+					}
+				}
+				if network == "udp6" {
+					v6Err = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1)
+				}
+			}); err != nil {
+				return err
+			}
+			return v6Err
+		},
+	}
+}
+
+func listenAppleUDP(network string, port int) (*net.UDPConn, int, error) {
+	lc := appleUDPListenConfig()
+	pc, err := lc.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
+	if err != nil {
+		return nil, 0, err
+	}
+	uc := pc.(*net.UDPConn)
+	uaddr, err := net.ResolveUDPAddr(uc.LocalAddr().Network(), uc.LocalAddr().String())
+	if err != nil {
+		uc.Close()
+		return nil, 0, err
+	}
+	return uc, uaddr.Port, nil
+}
+
+func (b *appleWireGuardBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ipv4 != nil || b.ipv6 != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+
+	var v4conn, v6conn *net.UDPConn
+	var port int
+	var err error
+	for tries := 0; tries < 10; tries++ {
+		port = int(uport)
+		v4conn, port, err = listenAppleUDP("udp4", port)
+		if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
+			return nil, 0, err
+		}
+		v6conn, port, err = listenAppleUDP("udp6", port)
+		if uport == 0 && errors.Is(err, syscall.EADDRINUSE) {
+			if v4conn != nil {
+				v4conn.Close()
+				v4conn = nil
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
+			if v4conn != nil {
+				v4conn.Close()
+			}
+			return nil, 0, err
+		}
+		break
+	}
+	if v4conn == nil && v6conn == nil {
+		return nil, 0, syscall.EAFNOSUPPORT
+	}
+
+	var fns []conn.ReceiveFunc
+	if v4conn != nil {
+		b.ipv4 = v4conn
+		fns = append(fns, makeAppleReceive(v4conn))
+	}
+	if v6conn != nil {
+		b.ipv6 = v6conn
+		fns = append(fns, makeAppleReceive(v6conn))
+	}
+	return fns, uint16(port), nil
+}
+
+func makeAppleReceive(c *net.UDPConn) conn.ReceiveFunc {
+	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		n, addr, err := c.ReadFromUDPAddrPort(packets[0])
+		if err != nil {
+			return 0, err
+		}
+		if addr.Addr().Is4In6() {
+			addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+		}
+		sizes[0] = n
+		eps[0] = &appleEndpoint{AddrPort: addr}
+		return 1, nil
+	}
+}
+
+func (b *appleWireGuardBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var err1, err2 error
+	if b.ipv4 != nil {
+		err1 = b.ipv4.Close()
+		b.ipv4 = nil
+	}
+	if b.ipv6 != nil {
+		err2 = b.ipv6.Close()
+		b.ipv6 = nil
+	}
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func (b *appleWireGuardBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	ae, ok := ep.(*appleEndpoint)
+	if !ok {
+		return conn.ErrWrongEndpointType
+	}
+	b.mu.Lock()
+	var c *net.UDPConn
+	if ae.Addr().Is6() {
+		c = b.ipv6
+	} else {
+		c = b.ipv4
+	}
+	b.mu.Unlock()
+	if c == nil {
+		return syscall.EAFNOSUPPORT
+	}
+	for _, buf := range bufs {
+		if _, err := c.WriteToUDPAddrPort(buf, ae.AddrPort); err != nil {
+			return err
+		}
+	}
+	return nil
+}

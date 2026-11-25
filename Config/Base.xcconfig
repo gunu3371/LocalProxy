@@ -3,4 +3,5 @@ LP_BUNDLE_ID = local.localproxy
 #include? "Local.xcconfig"
 
 ARCHS = arm64
+OTHER_LDFLAGS = $(inherited) -framework Network
 SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug] = DEBUG

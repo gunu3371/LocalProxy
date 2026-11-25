@@ -23,6 +23,14 @@ type TrafficRecord struct {
 type trafficCounter struct {
 	client, host                      string
 	uploaded, downloaded, first, last atomic.Int64
+	released                          atomic.Bool
+}
+
+// Called after both relay directions have finished writing this counter.
+func (c *trafficCounter) release() {
+	if c != nil {
+		c.released.Store(true)
+	}
 }
 
 func (c *trafficCounter) add(up, down int64) {
@@ -37,24 +45,18 @@ func (c *trafficCounter) add(up, down int64) {
 }
 
 type trafficStore struct {
-	pending sync.Map
-	saveMu  sync.Mutex
-	cache   []TrafficRecord
-	mu      sync.Mutex
-	path    string
-	rows    map[string]TrafficRecord
-	dirty   bool
+	pending    sync.Map
+	saveMu     sync.Mutex
+	cache      []TrafficRecord
+	mu         sync.Mutex
+	path       string
+	rows       map[string]TrafficRecord
+	dirty      bool
+	stopSaving chan struct{}
+	savingDone chan struct{}
 }
 
-var historyStores = map[string]*trafficStore{}
-
 func openTraffic(path string) (*trafficStore, error) {
-	// Called under the engine lifecycle mutex (or sequentially from tests).
-	if path != "" {
-		if s := historyStores[path]; s != nil {
-			return s, nil
-		}
-	}
 	s := &trafficStore{path: path, rows: make(map[string]TrafficRecord)}
 	if path != "" {
 		b, e := os.ReadFile(path)
@@ -69,52 +71,92 @@ func openTraffic(path string) (*trafficStore, error) {
 		} else if !os.IsNotExist(e) {
 			return nil, e
 		}
-		historyStores[path] = s
-		go func() {
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-			for range ticker.C {
+	}
+	return s, nil
+}
+
+// Only a running service owns a saver. Reading saved history starts no workers
+// and keeps no process-wide reference to the loaded records.
+func (s *trafficStore) startSaving() {
+	if s.path == "" {
+		return
+	}
+	s.stopSaving = make(chan struct{})
+	s.savingDone = make(chan struct{})
+	go func() {
+		defer close(s.savingDone)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopSaving:
+				return
+			case <-ticker.C:
 				if e := s.flush(); e != nil {
 					logf("Traffic save: %v", e)
 				}
 			}
-		}()
+		}
+	}()
+}
+
+func (s *trafficStore) close() error {
+	if s == nil {
+		return nil
 	}
-	return s, nil
+	if s.stopSaving != nil {
+		// Lifecycle calls are serialized; allow an already stopped service.
+		select {
+		case <-s.stopSaving:
+		default:
+			close(s.stopSaving)
+		}
+		<-s.savingDone
+	}
+	return s.flush()
 }
 func (s *trafficStore) counter(client, host string) *trafficCounter {
 	if s == nil || client == "" {
 		return nil
 	}
-	key := client + "\x00" + host
-	if c, ok := s.pending.Load(key); ok {
-		return c.(*trafficCounter)
-	}
-	c, _ := s.pending.LoadOrStore(key, &trafficCounter{client: client, host: host})
-	return c.(*trafficCounter)
+	c := &trafficCounter{client: client, host: host}
+	s.pending.Store(c, struct{}{})
+	return c
 }
 func (s *trafficStore) add(client, host string, up, down int64) {
-	s.counter(client, host).add(up, down)
+	c := s.counter(client, host)
+	c.add(up, down)
+	c.release()
 }
 
 // Caller holds mu; packet writers only touch atomic counters.
 func (s *trafficStore) drain() {
-	s.pending.Range(func(key, value any) bool {
-		c := value.(*trafficCounter)
+	s.pending.Range(func(key, _ any) bool {
+		c := key.(*trafficCounter)
+		// Observe release before draining to avoid losing a concurrent final write.
+		if c.released.Load() {
+			s.pending.Delete(key)
+		}
 		up, down := c.uploaded.Swap(0), c.downloaded.Swap(0)
 		if up+down == 0 {
 			return true
 		}
-		r := s.rows[key.(string)]
+		rowKey := c.client + "\x00" + c.host
+		r := s.rows[rowKey]
 		if r.ClientKey == "" {
 			r.ClientKey = c.client
 			r.Host = c.host
 			r.FirstSeen = c.first.Load()
 		}
+		if first := c.first.Load(); first < r.FirstSeen {
+			r.FirstSeen = first
+		}
 		r.Uploaded += up
 		r.Downloaded += down
-		r.LastSeen = c.last.Load()
-		s.rows[key.(string)] = r
+		if last := c.last.Load(); last > r.LastSeen {
+			r.LastSeen = last
+		}
+		s.rows[rowKey] = r
 		s.dirty = true
 		s.cache = nil
 		return true
@@ -176,7 +218,7 @@ func (s *trafficStore) flush() (err error) {
 	}
 	return os.Rename(temp, s.path)
 }
-func (s *service) meter(clientIP, destination string) func(int64, int64) {
+func (s *service) meter(clientIP, destination string) (func(int64, int64), func()) {
 	s.mu.Lock()
 	key := s.peerIdentities[clientIP]
 	s.mu.Unlock()
@@ -185,5 +227,5 @@ func (s *service) meter(clientIP, destination string) func(int64, int64) {
 		host = destination
 	}
 	counter := s.history.counter(key, host)
-	return counter.add
+	return counter.add, counter.release
 }

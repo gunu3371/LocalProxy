@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -45,14 +47,21 @@ func freePort(t *testing.T, network string) int {
 	return c.Addr().(*net.TCPAddr).Port
 }
 func TestGatewayEndToEnd(t *testing.T) {
+	for _, mtu := range []int{1280, 1380, 1420} {
+		t.Run(fmt.Sprint(mtu), func(t *testing.T) { testGatewayEndToEnd(t, mtu) })
+	}
+}
+
+func testGatewayEndToEnd(t *testing.T, mtu int) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgport, socksport := freePort(t, "udp"), freePort(t, "tcp")
-	if e := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, SOCKSPort: socksport}); e != nil {
+	if e := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, WireGuardMTU: mtu, SOCKSPort: socksport}); e != nil {
 		t.Fatal(e)
 	}
 	defer func() { current.stop(); current = nil }()
-	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "gateway-ok") }))
+	payload := strings.Repeat("gateway-ok", 8192)
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, payload) }))
 	target.Listener.Close()
 	var e error
 	target.Listener, e = net.Listen("tcp", "0.0.0.0:0")
@@ -91,11 +100,11 @@ func TestGatewayEndToEnd(t *testing.T) {
 		}
 		fmt.Fprint(c, "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
 		b, e := io.ReadAll(c)
-		if e != nil || !strings.Contains(string(b), "gateway-ok") {
+		if e != nil || !strings.Contains(string(b), payload) {
 			t.Fatalf("HTTP: %q %v", b, e)
 		}
 	})
-	tun, ns, e := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd77::2")}, nil, 1280)
+	tun, ns, e := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd77::2")}, nil, mtu)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -120,7 +129,7 @@ func TestGatewayEndToEnd(t *testing.T) {
 		c.SetDeadline(time.Now().Add(5 * time.Second))
 		fmt.Fprint(c, "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
 		b, e := io.ReadAll(c)
-		if e != nil || !strings.Contains(string(b), "gateway-ok") {
+		if e != nil || !strings.Contains(string(b), payload) {
 			t.Fatalf("HTTP: %q %v", b, e)
 		}
 	})
@@ -148,15 +157,53 @@ func TestGatewayEndToEnd(t *testing.T) {
 		}
 		defer c.Close()
 		c.SetDeadline(time.Now().Add(5 * time.Second))
-		for _, message := range []string{"first", "second-datagram"} {
-			if _, e = c.Write([]byte(message)); e != nil {
+		for _, message := range [][]byte{[]byte("first"), []byte("second-datagram"), bytes.Repeat([]byte{0x7b}, mtu-48)} {
+			if _, e = c.Write(message); e != nil {
 				t.Fatal(e)
 			}
-			b := make([]byte, 1024)
+			b := make([]byte, 2048)
 			n, e := c.Read(b)
-			if e != nil || string(b[:n]) != message {
+			if e != nil || !bytes.Equal(b[:n], message) {
 				t.Fatalf("UDP: %q %v", b[:n], e)
 			}
+		}
+	})
+	t.Run("Stop with active relays", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := ns.DialContext(ctx, "tcp", targetAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		response, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep the HTTP keep-alive connection open: shutdown must close the
+		// external socket and finish both relay directions without client help.
+		s := current
+		g := s.tun
+		finished := make(chan struct{})
+		go func() { s.stop(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server stop hung with active relays")
+		}
+		s.history.snapshot()
+		s.mu.Lock()
+		connections := len(s.connections)
+		s.mu.Unlock()
+		if connections != 0 || len(s.flowSnapshot()) != 0 || pendingTraffic(s.history) != 0 || len(g.stack.NICInfo()) != 0 {
+			t.Fatal("shutdown retained sockets, flows, counters, or NICs")
 		}
 	})
 }

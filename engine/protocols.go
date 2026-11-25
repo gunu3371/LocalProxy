@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"net"
 	"time"
@@ -10,6 +9,18 @@ import (
 
 func enabled(v *bool) bool { return v == nil || *v }
 func (s *service) configure(cfg Config) error {
+	if cfg.CellularOnly != s.cellularOnly {
+		return fmt.Errorf("stop both servers before changing internet egress")
+	}
+	if enabled(cfg.EnableWireGuard) {
+		mtu, e := wireGuardMTU(cfg.WireGuardMTU)
+		if e != nil {
+			return e
+		}
+		if s.wg != nil && s.tun.mtu != mtu {
+			return fmt.Errorf("stop WireGuard before changing MTU")
+		}
+	}
 	if enabled(cfg.EnableWireGuard) && s.wg == nil {
 		if e := s.startWireGuard(cfg); e != nil {
 			return e
@@ -24,7 +35,7 @@ func (s *service) configure(cfg Config) error {
 	} else if !enabled(cfg.EnableSOCKS) {
 		s.stopSOCKS()
 	}
-	return nil
+	return s.configureDebug(cfg)
 }
 func (s *service) allowKind(kind string) {
 	s.mu.Lock()
@@ -61,7 +72,11 @@ func (s *service) startWireGuard(cfg Config) error {
 	if e != nil {
 		return e
 	}
-	t, e := newGateway(s)
+	mtu, e := wireGuardMTU(cfg.WireGuardMTU)
+	if e != nil {
+		return e
+	}
+	t, e := newGateway(s, mtu)
 	if e != nil {
 		return e
 	}
@@ -77,7 +92,11 @@ func (s *service) startWireGuard(cfg Config) error {
 	}
 	s.mu.Unlock()
 	s.allowKind("wireguard")
-	d := device.NewDevice(t, conn.NewDefaultBind(), &device.Logger{Verbosef: func(string, ...any) {}, Errorf: logf})
+	d := device.NewDevice(t, newWireGuardBind(), &device.Logger{Verbosef: func(format string, args ...any) {
+		if s.debugVerbose.Load() {
+			logf("WireGuard: "+format, args...)
+		}
+	}, Errorf: logf})
 	if e = d.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\n", priv, cfg.WireGuardPort) + peers); e != nil {
 		d.Close()
 		s.closeKind("wireguard")
@@ -113,14 +132,17 @@ func (s *service) startSOCKS(cfg Config) error {
 	}
 	s.allowKind("socks")
 	s.listener = l
+	s.workers.Add(1)
 	go func() {
+		defer s.workers.Done()
 		for {
 			c, e := l.Accept()
 			if e != nil {
 				return
 			}
 			if s.trackKind(c, "socks") {
-				go s.socks(c)
+				s.workers.Add(1)
+				go func() { defer s.workers.Done(); s.socks(c) }()
 			}
 		}
 	}()

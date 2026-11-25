@@ -2,7 +2,7 @@
 
 ## 셀룰러 전용 인터넷 출구
 
-상태: **계획 단계 · 미구현**. 현재 버전은 iOS 기본 주소 조회와 라우팅을 사용한다. 공유기에 Wi-Fi로 연결되어 있으면 외부 연결도 Wi-Fi를 사용할 수 있다.
+상태: **구현 완료 · iPhone 17 실기기 검증 완료(공유기 Wi-Fi DHCP + IPv6 전용/464XLAT 셀룰러)**. 서버 탭의 ‘인터넷 출구’에서 선택한다. 기본값인 자동 모드는 iOS 기본 주소 조회와 라우팅을 사용한다.
 
 목표는 iPhone이 공유기 Wi-Fi에 연결된 상태에서, 같은 공유기의 클라이언트 요청은 Wi-Fi로 받고 인터넷 목적지로의 연결은 iPhone 셀룰러 데이터로 내보내는 것이다.
 
@@ -28,18 +28,19 @@
 
 ### 외부 소켓 어댑터
 
-1. Swift Network.framework의 `NWConnection`과 `NWParameters.requiredInterfaceType = .cellular`을 사용한다.
-2. Swift의 비동기 TCP 스트림·UDP 데이터그램을 Go 중계 엔진에서 사용할 수 있는 어댑터로 연결한다. 기존 `net.Conn` 의미와 취소/종료 동작을 유지한다.
-3. SOCKS5 CONNECT, SOCKS5 UDP ASSOCIATE, WireGuard TCP/UDP 사용자 공간 중계가 동일한 출구 정책을 사용하게 한다.
-4. SOCKS5 수신 소켓과 UDP 릴레이, WireGuard의 외부 터널 수신 소켓은 Wi-Fi/USB 클라이언트가 접근할 수 있게 유지한다. 이 서버 소켓에 셀룰러 전용 정책을 적용하지 않는다.
-5. `pdp_ip*` 중 첫 번째 활성 인터페이스를 임의로 골라 바인딩하는 이전 방식을 재도입하지 않는다.
+1. `nw_path_monitor(nw_interface_type_cellular)`로 활성 셀룰러 인터페이스(`pdp_ip*`)와 IPv4/IPv6 지원 여부를 실시간 추적한다.
+2. IP 리터럴 목적지(WireGuard TCP·UDP)는 활성 셀룰러 인터페이스에 `IPV6_BOUND_IF`/`IP_BOUND_IF`로 직접 바인딩한 네이티브 Go BSD 소켓을 사용한다. IPv6 전용 셀룰러(`v4=0, v6=1`, 464XLAT/NAT64 환경)에서는 Wi-Fi 연결 중 `Network.framework`가 IPv4 리터럴에서 `path=unsatisfied`로 정체되는 iOS 동작을 우회하기 위해 RFC 6052 Well-Known Prefix(`64:ff9b::/96`)로 IPv6 주소를 합성해 `IPV6_BOUND_IF`로 직접 연결한다.
+3. 도메인 목적지(SOCKS5 등)와 폴백 경로에는 `Network.framework`의 `nw_connection_t`(`nw_parameters_set_required_interface_type(..., nw_interface_type_cellular)`, `TCP_NODELAY`, 파이프라이닝 I/O)를 사용한다.
+4. 사설·루프백·브로드캐스트·멀티캐스트·터널 내부 IP 리터럴은 셀룰러 전용 모드에서 `nw_connection` 대기 없이 즉시 `ENETUNREACH`로 거절한다.
+5. SOCKS5 수신 소켓과 UDP 릴레이, WireGuard의 외부 터널 수신 소켓은 Wi-Fi/USB 클라이언트가 접근할 수 있게 유지한다. WireGuard UDP 소켓에는 Wi-Fi 절전 지연을 줄이기 위해 `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`와 단계적 버퍼 크기를 적용한다.
+6. WireGuard의 IPv4 ICMP Echo는 자동 모드에서 기본 경로를 사용한다. 셀룰러 전용 모드에서는 ICMP 소켓을 활성 셀룰러 인터페이스에 고정한다.
 
 ### 주소 조회와 회선 변경
 
 - 도메인 조회와 IPv4/IPv6 연결은 가능한 한 Network.framework와 iOS 기본 처리에 맡긴다.
 - 앱 자체 NAT64 대역 탐색, 접두사 캐시, IPv6 주소 합성을 다시 추가하지 않는다.
 - IPv4 리터럴, IPv6 전용 셀룰러망, 클라이언트가 도메인을 직접 전달하는 경우를 각각 실기기에서 검증한다. OS가 모든 IPv4 리터럴을 자동 변환한다고 가정하지 않는다.
-- 셀룰러 소실·복구와 Wi-Fi 전환에서 연결 취소, 제한된 재시도, DNS 실패, UDP 세션 종료를 일관되게 처리한다.
+- 셀룰러 경로를 잃은 기존 연결은 종료하고 복구 후 새 연결을 허용한다. 개별 연결 시도는 최대 15초 대기한다.
 - 연결 준비 전 무제한 버퍼링을 막고 TCP 역압력, UDP 데이터그램 경계, 읽기/쓰기 제한 시간과 서버 종료를 보존한다.
 
 ### 화면과 진단

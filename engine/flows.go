@@ -26,11 +26,11 @@ func (s *service) beginFlow(client, dest, protocol string) func() {
 }
 func (s *service) flowSnapshot() []FlowInfo {
 	s.flowMu.Lock()
-	defer s.flowMu.Unlock()
 	result := make([]FlowInfo, 0, len(s.flows))
 	for _, f := range s.flows {
 		result = append(result, f)
 	}
+	s.flowMu.Unlock()
 	sort.Slice(result, func(i, j int) bool { return result[i].ID > result[j].ID })
 	if len(result) > 200 {
 		result = result[:200]

@@ -5,13 +5,17 @@ import Darwin
 struct ServerConfiguration: Codable {
     var HistoryPath: String? = nil
     var EgressInterface: String = ""
+    var CellularOnly: Bool? = nil
     var PrivateKey: String
     var PeerPublicKey: String? = nil
     var Peers: [ServerPeer]? = nil
     var WireGuardPort = 51820
+    var WireGuardMTU: Int? = nil
     var SOCKSPort = 9876
     var EnableWireGuard: Bool? = nil
     var EnableSOCKS: Bool? = nil
+    var DebugMode: Bool? = nil
+    var DebugPort: Int? = nil
 }
 struct KeyPair: Codable {
     var `private`: String
@@ -68,19 +72,8 @@ enum Engine {
         let raw = path.withCString { string(LPTraffic($0)) }
         return try JSONDecoder().decode([TrafficHistoryRecord].self, from: Data(raw.utf8))
     }
-    static func status() -> String { string(LPStatus()) }
-    static func cellularInterface() -> String? {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return nil }; defer { freeifaddrs(head) }
-        var p = head
-        while let item = p {
-            defer { p = item.pointee.ifa_next }
-            let name = String(cString: item.pointee.ifa_name)
-            if name.hasPrefix("pdp_ip"), (item.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
-               let address = item.pointee.ifa_addr,
-               address.pointee.sa_family == UInt8(AF_INET) || address.pointee.sa_family == UInt8(AF_INET6) { return name }
-        }
-        return nil
+    static func status(includeHistory: Bool = false) -> String {
+        string(includeHistory ? LPStatus() : LPLiveStatus())
     }
     static func addresses() -> [String] {
         var head: UnsafeMutablePointer<ifaddrs>?

@@ -1,5 +1,7 @@
 import SwiftUI
+import UIKit
 import CoreLocation
+import Network
 import NetworkExtension
 
 @main
@@ -16,9 +18,35 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     var peer: WireGuardPeerSnapshot { selectedClientID.flatMap { peerStatuses[$0] } ?? WireGuardPeerSnapshot() }
     var peerPublicKey: String { selectedClient?.keys.public ?? "" }
     @Published var wireGuardPort = 51820
-    @Published var running = false
+    @Published var wireGuardMTU: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "wireGuardMTU")
+        return [1280, 1380, 1420].contains(saved) ? saved : 1280
+    }() {
+        didSet { UserDefaults.standard.set(wireGuardMTU, forKey: "wireGuardMTU"); updateClientConfig() }
+    }
+    @Published var running = false { didSet { updateIdleTimer() } }
     @Published var wireGuardRunning = false
     @Published var socksRunning = false
+    @Published private(set) var debugMode = UserDefaults.standard.bool(forKey: "debugMode") {
+        didSet { UserDefaults.standard.set(debugMode, forKey: "debugMode") }
+    }
+    private struct DebugStatus: Decodable { let port: Int; let token: String }
+    @Published private var debugStatus: DebugStatus?
+    struct DebugAccess: Identifiable {
+        let id: String
+        let url: URL
+    }
+    var debugAccessLinks: [DebugAccess] {
+        guard let debugStatus else { return [] }
+        let interfaces = exportInterfaces
+        let addresses = interfaces.isEmpty ? [("이 기기", "127.0.0.1")] : interfaces.map { ($0.name, $0.address) }
+        return addresses.compactMap { name, address in
+            var parts = URLComponents()
+            parts.scheme = "http"; parts.host = address; parts.port = debugStatus.port
+            parts.path = "/"; parts.fragment = "token=\(debugStatus.token)"
+            return parts.url.map { DebugAccess(id: "\(name) · \(address)", url: $0) }
+        }
+    }
     @Published var connections: [ClientFlow] = []
     @Published var processUsage: ProcessUsage?
     @Published var usageSource = "앱 프로세스"
@@ -28,15 +56,28 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var localHistory: [TrafficHistoryRecord] = []
     private var extensionHistory: [TrafficHistoryRecord] = []
     private var lastHistorySave = Date.distantPast
+    private var lastHistoryRefresh = Date.distantPast
+    private var lastLocalHistoryRefresh = Date.distantPast
+    private var historyRefreshPending = false
+    private var extensionStatusRequest: UUID?
+    private var extensionStatusRequestedAt = Date.distantPast
     private var historyCacheURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("extension-traffic-cache.json") }
-    func traffic(for client: WireGuardClient) -> [TrafficHistoryRecord] { trafficHistory.filter { $0.clientKey == client.keys.public } }
+    private var historyByClient: [String: [TrafficHistoryRecord]] = [:]
+    private var totalsByClient: [String: (uploaded: Int64, downloaded: Int64)] = [:]
+    func traffic(for client: WireGuardClient) -> [TrafficHistoryRecord] { historyByClient[client.keys.public] ?? [] }
     func trafficTotals(for client: WireGuardClient) -> (uploaded: Int64, downloaded: Int64) {
-        traffic(for: client).reduce((uploaded: Int64(0), downloaded: Int64(0))) { ($0.uploaded + $1.uploaded, $0.downloaded + $1.downloaded) }
+        totalsByClient[client.keys.public] ?? (uploaded: 0, downloaded: 0)
     }
     private var previousSample: TimeInterval?
     private var statusSession = ""
     @Published var busy = false
-    @Published var mode = UserDefaults.standard.integer(forKey: "executionMode") { didSet { UserDefaults.standard.set(mode, forKey: "executionMode") } }
+    @Published var mode = UserDefaults.standard.integer(forKey: "executionMode") { didSet { UserDefaults.standard.set(mode, forKey: "executionMode"); updateIdleTimer() } }
+    private func updateIdleTimer() { UIApplication.shared.isIdleTimerDisabled = running && mode == 0 }
+    @Published var cellularOnly = UserDefaults.standard.bool(forKey: "cellularOnly") {
+        didSet { UserDefaults.standard.set(cellularOnly, forKey: "cellularOnly") }
+    }
+    @Published private(set) var cellularPathStatus = "확인 중…"
+    private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     @Published var endpoint = ""
     @Published var selectedExportInterface = UserDefaults.standard.string(forKey: "exportInterface") ?? "auto" {
         didSet { UserDefaults.standard.set(selectedExportInterface, forKey: "exportInterface"); updateClientConfig() }
@@ -58,6 +99,16 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var timer: Timer?
     override init() {
         super.init(); location.delegate = self
+        cellularMonitor.pathUpdateHandler = { [weak self] path in
+            let status: String
+            switch path.status {
+            case .satisfied: status = "사용 가능"
+            case .requiresConnection: status = "연결 시도 필요"
+            default: status = "사용 불가"
+            }
+            Task { @MainActor in self?.cellularPathStatus = status }
+        }
+        cellularMonitor.start(queue: DispatchQueue(label: "LocalProxy.cellular-path"))
         do {
             if let data = KeyStore.load(account: "clients-v2") {
                 let stored = try JSONDecoder().decode(ClientStore.self, from: data)
@@ -84,6 +135,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         if mode == 2 { mode = 0 }
         #endif
         #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--debug-web") { debugMode = true }
         if ProcessInfo.processInfo.arguments.contains("--smoke-server") {
             #if targetEnvironment(simulator)
             wireGuardPort = 51821
@@ -92,7 +144,11 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
         #endif
     }
-    func refresh() {
+    func refresh() { refresh(forceHistory: false) }
+    func refreshHistory() { refresh(forceHistory: true) }
+    private func refresh(forceHistory: Bool) {
+        if forceHistory { historyRefreshPending = true }
+        let includeHistory = historyRefreshPending || Date().timeIntervalSince(lastHistoryRefresh) >= 10
         addresses = Engine.addresses()
         if mode == 2 && running {
             usageSource = "Network Extension 프로세스"
@@ -102,43 +158,91 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             running = manager.connection.status == .connected
             busy = [.connecting, .disconnecting, .reasserting].contains(manager.connection.status)
             if running, let session = manager.connection as? NETunnelProviderSession {
-                try? session.sendProviderMessage(Data("status".utf8)) { [weak self] data in
-                    guard let data else { return }; Task { @MainActor in
-                        guard let self, self.mode == 2, self.running else { return }
-                        self.applyStatus(String(decoding: data, as: UTF8.self))
+                // Bound IPC to one request at a time, retrying if a provider stops responding.
+                if extensionStatusRequest == nil || Date().timeIntervalSince(extensionStatusRequestedAt) >= 10 {
+                    let request = UUID()
+                    extensionStatusRequest = request; extensionStatusRequestedAt = Date()
+                    do {
+                        try session.sendProviderMessage(Data((includeHistory ? "status-history" : "status").utf8)) { [weak self] data in
+                            Task { @MainActor in
+                                guard let self, self.extensionStatusRequest == request else { return }
+                                self.extensionStatusRequest = nil
+                                guard let data, self.mode == 2, self.running else { return }
+                                self.applyStatus(String(decoding: data, as: UTF8.self))
+                                if !includeHistory && self.historyRefreshPending { self.refreshHistory() }
+                            }
+                        }
+                    } catch {
+                        extensionStatusRequest = nil
                     }
                 }
             }
         } else {
-            applyStatus(Engine.status())
+            extensionStatusRequest = nil
+            applyStatus(Engine.status(includeHistory: includeHistory))
         }
+        if !running { debugStatus = nil }
         if !wireGuardRunning { peerStatuses = [:]; previousSample = nil; connections = [] }
 
-        if !running || mode == 2 {
-            do { localHistory = try Engine.trafficHistory() } catch { message = "트래픽 기록 읽기 실패: " + error.localizedDescription }
+        // Offline local history cannot change until this app runs the server
+        // again. Reload on demand/stop, avoiding full JSON allocations on a timer.
+        if (!running || mode == 2) && (forceHistory || lastLocalHistoryRefresh == .distantPast) {
+            do {
+                localHistory = try Engine.trafficHistory()
+                lastLocalHistoryRefresh = Date()
+                rebuildTrafficHistory()
+            } catch { message = "트래픽 기록 읽기 실패: " + error.localizedDescription }
         }
-        trafficHistory = TrafficHistoryRecord.merged(localHistory + extensionHistory)
         updateClientConfig()
     }
+    private func rebuildTrafficHistory() {
+        let records = TrafficHistoryRecord.merged(localHistory + extensionHistory)
+        historyByClient = Dictionary(grouping: records, by: \.clientKey)
+        var totals: [String: (uploaded: Int64, downloaded: Int64)] = [:]
+        for record in records {
+            var total = totals[record.clientKey] ?? (uploaded: 0, downloaded: 0)
+            total.uploaded += record.uploaded; total.downloaded += record.downloaded
+            totals[record.clientKey] = total
+        }
+        totalsByClient = totals
+        trafficHistory = records
+    }
+    private struct StatusEnvelope: Decodable {
+        var running: Bool?
+        var cellularOnly: Bool?
+        var wireguardRunning: Bool?
+        var socksRunning: Bool?
+        var session: String?
+        var logs: [String]?
+        var wireguard: String?
+        var processUsage: ProcessUsage?
+        var connections: [ClientFlow]?
+        var traffic: [TrafficHistoryRecord]?
+        var debug: DebugStatus?
+    }
     private func applyStatus(_ raw: String) {
-        guard let data = raw.data(using: .utf8), let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        if mode != 2 { running = value["running"] as? Bool ?? false }
-        let lines = value["logs"] as? [String] ?? []
+        guard let data = raw.data(using: .utf8), let value = try? JSONDecoder().decode(StatusEnvelope.self, from: data) else { return }
+        if mode != 2 { running = value.running ?? false }
+        if value.running == true, let policy = value.cellularOnly, policy != cellularOnly {
+            cellularOnly = policy
+        }
+        let lines = value.logs ?? []
         logs = lines.isEmpty ? "아직 연결 기록이 없습니다." : lines.joined(separator: "\n")
         if mode == 2 {
-            struct ResourceEnvelope: Decodable { var processUsage: ProcessUsage? }
-            processUsage = (try? JSONDecoder().decode(ResourceEnvelope.self, from: data))?.processUsage
+            processUsage = value.processUsage
             usageSource = "Network Extension 프로세스"; extensionUsageReceived = Date()
         }
-        let ipc = value["wireguard"] as? String ?? ""
-        wireGuardRunning = value["wireguardRunning"] as? Bool ?? false
-        socksRunning = value["socksRunning"] as? Bool ?? false
-        let session = value["session"] as? String ?? ""
+        let ipc = value.wireguard ?? ""
+        wireGuardRunning = value.wireguardRunning ?? false
+        socksRunning = value.socksRunning ?? false
+        debugStatus = value.debug
+        let session = value.session ?? ""
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = previousSample.map { now - $0 } ?? 0
+        let snapshots = WireGuardPeerSnapshot.snapshots(ipc: ipc)
         var next: [UUID: WireGuardPeerSnapshot] = [:]
         for client in clients {
-            var sample = WireGuardPeerSnapshot(ipc: ipc, publicKey: client.keys.public)
+            var sample = snapshots[client.keys.public] ?? WireGuardPeerSnapshot()
             if session == statusSession, elapsed > 0, let old = peerStatuses[client.id] {
                 sample.receivedSpeed = Double(max(0, sample.receivedBytes - old.receivedBytes)) / elapsed
                 sample.sentSpeed = Double(max(0, sample.sentBytes - old.sentBytes)) / elapsed
@@ -146,16 +250,20 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             next[client.id] = sample
         }
         peerStatuses = next; previousSample = now; statusSession = session
-        connections = ClientFlow.fromStatus(data)
-        let records = TrafficHistoryRecord.fromStatus(data)
-        if mode == 2 {
-            extensionHistory = records
-            if Date().timeIntervalSince(lastHistorySave) >= 5 {
-                do { try JSONEncoder().encode(records).write(to: historyCacheURL, options: .atomic); lastHistorySave = Date() }
-                catch { message = "트래픽 기록 저장 실패: " + error.localizedDescription }
-            }
-        } else if running { localHistory = records }
-        trafficHistory = TrafficHistoryRecord.merged(localHistory + extensionHistory)
+        connections = value.connections ?? []
+        // A live response omits history; retain the last full snapshot.
+        if let records = value.traffic {
+            historyRefreshPending = false
+            lastHistoryRefresh = Date()
+            if mode == 2 {
+                extensionHistory = records
+                if Date().timeIntervalSince(lastHistorySave) >= 5 {
+                    do { try JSONEncoder().encode(records).write(to: historyCacheURL, options: .atomic); lastHistorySave = Date() }
+                    catch { message = "트래픽 기록 저장 실패: " + error.localizedDescription }
+                }
+            } else if running { localHistory = records }
+            rebuildTrafficHistory()
+        }
         if !ipc.isEmpty { logs += "\n\n" + ipc }
     }
     func updateClientConfig() {
@@ -164,8 +272,8 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         [Interface]
         PrivateKey = \(client.keys.private)
         Address = \(client.ipv4)/32, \(client.ipv6)/128
-        DNS = 1.1.1.1
-        MTU = 1280
+        DNS = 1.1.1.1, 2606:4700:4700::1111
+        MTU = \(wireGuardMTU)
 
         [Peer]
         PublicKey = \(server.public)
@@ -212,21 +320,24 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         let socks = kind == "socks" ? enabled : socksRunning
         changeProtocols(wireGuard: wg, socks: socks)
     }
-    func toggle() { changeProtocols(wireGuard: !running, socks: !running) }
-    private func changeProtocols(wireGuard: Bool, socks: Bool) {
+    func toggle() { changeProtocols(wireGuard: !running, socks: false) }
+    func setDebugMode(_ enabled: Bool) {
+        guard !busy else { return }
+        if !running { debugMode = enabled; return }
+        changeProtocols(wireGuard: wireGuardRunning, socks: socksRunning, debug: enabled)
+    }
+    private func changeProtocols(wireGuard: Bool, socks: Bool, debug: Bool? = nil) {
         guard !busy else { return }; busy = true
         Task {
-            defer { busy = false; refresh() }
+            defer { busy = false; refreshHistory() }
             do {
                 if !wireGuard && !socks {
                     if mode == 2 { manager?.connection.stopVPNTunnel() } else { LPStop() }
                     location.stopUpdatingLocation(); return
                 }
                 guard let server else { throw NSError(domain: "Keys", code: 1) }
-                let config = ServerConfiguration(PrivateKey: server.private, Peers: clients.filter(\.enabled).map { ServerPeer(PublicKey: $0.keys.public, IPv4: $0.ipv4, IPv6: $0.ipv6) }, WireGuardPort: wireGuardPort, EnableWireGuard: wireGuard, EnableSOCKS: socks)
-                #if !targetEnvironment(simulator)
-                guard Engine.cellularInterface() != nil else { throw failure("셀룰러 데이터를 켜 주세요. 사용 가능한 셀룰러 인터페이스가 없습니다.") }
-                #endif
+                let requestedDebugMode = debug ?? debugMode
+                let config = ServerConfiguration(CellularOnly: cellularOnly, PrivateKey: server.private, Peers: clients.filter(\.enabled).map { ServerPeer(PublicKey: $0.keys.public, IPv4: $0.ipv4, IPv6: $0.ipv6) }, WireGuardPort: wireGuardPort, WireGuardMTU: wireGuardMTU, EnableWireGuard: wireGuard, EnableSOCKS: socks, DebugMode: requestedDebugMode)
                 if mode == 2 {
                     if running, let session = manager?.connection as? NETunnelProviderSession {
                         let data = try JSONEncoder().encode(config)
@@ -237,7 +348,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
                         guard let response, String(decoding: response, as: UTF8.self) == "ok" else { throw failure("서버 설정 변경 실패") }
                     } else { try await startExtension(config) }
                 } else {
-                    if mode == 1 {
+                    if mode == 1 && debug == nil {
                         guard CLLocationManager.locationServicesEnabled() else { throw failure("설정에서 위치 서비스를 켜 주세요.") }
                         guard location.authorizationStatus == .authorizedAlways else {
                             location.requestAlwaysAuthorization()
@@ -246,11 +357,12 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
                         location.allowsBackgroundLocationUpdates = true
                         location.showsBackgroundLocationIndicator = true
                         location.pausesLocationUpdatesAutomatically = false
-                        location.desiredAccuracy = kCLLocationAccuracyHundredMeters
+                        location.desiredAccuracy = kCLLocationAccuracyThreeKilometers
                         location.startUpdatingLocation()
                     }
                     do { try Engine.configure(config) } catch { if !running { location.stopUpdatingLocation() }; throw error }
                 }
+                debugMode = requestedDebugMode
             } catch { message = error.localizedDescription }
         }
     }

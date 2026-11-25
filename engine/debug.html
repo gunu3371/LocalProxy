@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WireGuard 진단 · LocalProxy</title>
+<link rel="stylesheet" href="/debug.css">
+<script src="/debug.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+<h1>WireGuard 진단</h1>
+<p>LocalProxy 서버의 피어와 연결 상태를 확인합니다.</p>
+<div class="controls">
+<button id="refresh" type="button">새로고침</button>
+<button id="download" type="button" disabled>진단 JSON 저장</button>
+<label><input id="auto" type="checkbox" checked> 2초마다 갱신</label>
+</div>
+<p id="notice">서버에 연결하는 중…</p>
+<p id="announcements" class="sr-only" role="status" aria-live="polite"></p>
+</header>
+<section aria-labelledby="server-title">
+<h2 id="server-title">서버 상태</h2>
+<dl id="summary"><dt>WireGuard</dt><dd>확인 중…</dd></dl>
+</section>
+<section aria-labelledby="profiler-title">
+<h2 id="profiler-title">지연 프로파일러</h2>
+<p class="hint">엔진 내부 구간별 지연(p50·p95·p99·최대)과 브라우저↔iPhone Wi-Fi RTT를 분리 측정합니다.</p>
+<div class="controls">
+<button id="probe-toggle" type="button">Wi-Fi RTT 프로브 시작</button>
+<button id="cellular-probe" type="button">셀룰러 경로 진단</button>
+<button id="profiler-reset" type="button">프로파일러 초기화</button>
+</div>
+<pre id="cellular-probe-out" hidden></pre>
+<dl id="probe-summary" class="metrics"><dt>Wi-Fi RTT 프로브</dt><dd>대기 중 (200ms 간격 `/api/ping`)</dd></dl>
+<dl id="profiler-summary" class="metrics"><dt>큐 · Dial</dt><dd>불러오는 중…</dd></dl>
+<div class="table-scroll" tabindex="0" role="region" aria-label="구간별 지연 통계 표">
+<table><thead><tr><th scope="col">구간</th><th scope="col">횟수</th><th scope="col">평균</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">최대</th></tr></thead><tbody id="profiler-stages"><tr><td colspan="7">데이터를 불러오는 중…</td></tr></tbody></table>
+</div>
+<h3>느린 이벤트 · 스톨 <span id="slow-count"></span></h3>
+<div class="table-scroll" tabindex="0" role="region" aria-label="느린 이벤트 표">
+<table><thead><tr><th scope="col">시각</th><th scope="col">구간</th><th scope="col">대상</th><th scope="col">지연</th><th scope="col">상세</th></tr></thead><tbody id="slow-events"><tr><td colspan="5">기록된 지연 이벤트가 없습니다.</td></tr></tbody></table>
+</div>
+</section>
+<section aria-labelledby="peers-title">
+<h2 id="peers-title">피어 <span id="peer-count"></span></h2>
+<p class="hint">송수신은 서버 기준입니다. 최근 핸드셰이크는 현재 연결 여부를 보장하지 않습니다.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="피어 상태 표">
+<table><thead><tr><th scope="col">피어 · 터널 주소</th><th scope="col">Endpoint</th><th scope="col">최근 핸드셰이크</th><th scope="col">수신 / 초</th><th scope="col">송신 / 초</th></tr></thead><tbody id="peers"><tr><td colspan="5">상태를 불러오는 중…</td></tr></tbody></table>
+</div>
+</section>
+<section aria-labelledby="flows-title">
+<h2 id="flows-title">활성 연결 <span id="flow-count"></span></h2>
+<p class="hint">최신 연결 최대 200개를 표시합니다.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="활성 연결 표">
+<table><thead><tr><th scope="col">클라이언트</th><th scope="col">프로토콜</th><th scope="col">목적지</th><th scope="col">연결 시간</th></tr></thead><tbody id="flows"><tr><td colspan="4">상태를 불러오는 중…</td></tr></tbody></table>
+</div>
+</section>
+<section aria-labelledby="logs-title"><h2 id="logs-title">최근 로그</h2><pre id="logs">로그를 불러오는 중…</pre></section>
+<details><summary>WireGuard 원본 상태 · 비밀키 제외</summary><pre id="ipc"></pre></details>
+<footer>개인키와 preshared key는 진단에 포함되지 않습니다. Endpoint와 접속 목적지는 포함됩니다.</footer>
+</main>
+</body>
+</html>

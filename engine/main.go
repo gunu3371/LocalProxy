@@ -15,28 +15,34 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"io"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
 
 type Config struct {
 	HistoryPath     string
-	EgressInterface string
+	CellularOnly    bool
 	PrivateKey      string
 	PeerPublicKey   string
 	Peers           []PeerConfig
 	WireGuardPort   int
+	WireGuardMTU    int
 	SOCKSPort       int
 	EnableWireGuard *bool
 	EnableSOCKS     *bool
+	DebugMode       bool
+	DebugPort       int
 }
 type service struct {
 	history        *trafficStore
 	peerIdentities map[string]string
 	dialer         net.Dialer
+	cellularOnly   bool
 	wg             *device.Device
 	tun            *gateway
 	listener       net.Listener
@@ -49,6 +55,12 @@ type service struct {
 	flowMu         sync.Mutex
 	flows          map[uint64]FlowInfo
 	nextFlow       uint64
+	debug          *debugServer
+	debugVerbose   atomic.Bool
+	profiler       *latencyProfiler
+	workers        sync.WaitGroup
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 var lifecycle sync.Mutex
@@ -94,13 +106,20 @@ func (s *service) untrack(c net.Conn) {
 	c.Close()
 }
 func (s *service) stop() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.stopDebug()
 	s.stopSOCKS()
 	s.stopWireGuard()
-	if e := s.history.flush(); e != nil {
+	s.workers.Wait()
+	if e := s.history.close(); e != nil {
 		logf("Traffic save: %v", e)
 	}
 	s.mu.Lock()
-	s.closed = true
 	for c := range s.connections {
 		c.Close()
 	}
@@ -111,9 +130,15 @@ func start(cfg Config) error {
 	if e != nil {
 		return e
 	}
-	s := &service{connections: make(map[net.Conn]bool), history: history}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &service{connections: make(map[net.Conn]bool), history: history, ctx: ctx, cancel: cancel, cellularOnly: cfg.CellularOnly, profiler: newLatencyProfiler()}
+	history.startSaving()
 	s.dialer.Timeout = 15 * time.Second
-	logf("Egress: iOS/system default routing")
+	if cfg.CellularOnly {
+		logf("Egress: cellular only (TCP/UDP)")
+	} else {
+		logf("Egress: iOS/system default routing")
+	}
 	if e := s.configure(cfg); e != nil {
 		s.stop()
 		return e
@@ -135,15 +160,21 @@ func (s *service) relayMetered(a, b net.Conn, meter func(int64, int64)) {
 		return
 	}
 	defer s.untrack(b)
+	target := ""
+	if b.RemoteAddr() != nil {
+		target = b.RemoteAddr().String()
+	}
+	started := time.Now()
+	var firstDown atomic.Bool
 	done := make(chan struct{})
 	go func() {
-		copyStream(meterWriter{b, meter, true}, a)
+		copyStream(meterWriter{Writer: b, meter: meter, upload: true, profiler: s.profiler, target: target}, a)
 		if c, ok := b.(interface{ CloseWrite() error }); ok {
 			c.CloseWrite()
 		}
 		close(done)
 	}()
-	copyStream(meterWriter{a, meter, false}, b)
+	copyStream(meterWriter{Writer: a, meter: meter, upload: false, profiler: s.profiler, target: target, started: started, firstByte: &firstDown}, b)
 	if c, ok := a.(interface{ CloseWrite() error }); ok {
 		c.CloseWrite()
 	}
@@ -152,9 +183,16 @@ func (s *service) relayMetered(a, b net.Conn, meter func(int64, int64)) {
 	<-done
 }
 func (s *service) dial(network, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(s.context(), 15*time.Second)
 	defer cancel()
 	return s.dialContext(ctx, network, address)
+}
+
+func (s *service) context() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 func (s *service) socks(c net.Conn) {
 	defer s.untrack(c)
@@ -225,6 +263,8 @@ func (s *service) socks(c net.Conn) {
 	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	out, e := s.dial("tcp", address)
+	// The handshake deadline may have elapsed while waiting for the outbound path.
+	c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if e != nil {
 		c.Write([]byte{5, socksReply(e), 0, 1, 0, 0, 0, 0, 0, 0})
 		logf("SOCKS connect: %v", e)
@@ -280,13 +320,32 @@ func LPStop() {
 		current.stop()
 		current = nil
 		logf("Stopped")
+		// Stopping a server does not exit the host app. Return unused Go heap
+		// pages now instead of waiting for the idle runtime's scavenger.
+		debug.FreeOSMemory()
 	}
 }
 
 //export LPStatus
 func LPStatus() *C.char {
+	return C.CString(statusJSON(true))
+}
+
+//export LPLiveStatus
+func LPLiveStatus() *C.char {
+	return C.CString(statusJSON(false))
+}
+
+func statusJSON(includeTraffic bool) string {
 	lifecycle.Lock()
-	defer lifecycle.Unlock()
+	status := statusSnapshot(includeTraffic)
+	lifecycle.Unlock()
+	b, _ := json.Marshal(status)
+	return string(b)
+}
+
+// Caller holds lifecycle; all returned data is owned by this snapshot.
+func statusSnapshot(includeTraffic bool) map[string]any {
 	lock.Lock()
 	l := append([]string(nil), logs...)
 	lock.Unlock()
@@ -296,16 +355,27 @@ func LPStatus() *C.char {
 	}
 	wg, socks, session := false, false, ""
 	flows := make([]FlowInfo, 0)
-	traffic := make([]TrafficRecord, 0)
 	if current != nil {
 		wg = current.wg != nil
 		socks = current.listener != nil
 		session = current.session
 		flows = current.flowSnapshot()
-		traffic = current.history.snapshot()
 	}
-	b, _ := json.Marshal(map[string]any{"running": wg || socks, "wireguardRunning": wg, "socksRunning": socks, "session": session, "connections": flows, "traffic": traffic, "logs": l, "wireguard": redact(ipc)})
-	return C.CString(string(b))
+	status := map[string]any{"running": wg || socks, "wireguardRunning": wg, "socksRunning": socks, "session": session, "connections": flows, "logs": l, "wireguard": redact(ipc)}
+	if current != nil {
+		status["cellularOnly"] = current.cellularOnly
+	}
+	if current != nil && current.debug != nil {
+		status["debug"] = map[string]any{"port": current.debug.port, "token": current.debug.token}
+	}
+	if includeTraffic {
+		traffic := make([]TrafficRecord, 0)
+		if current != nil {
+			traffic = current.history.snapshot()
+		}
+		status["traffic"] = traffic
+	}
+	return status
 }
 func redact(v string) string {
 	var out []string
@@ -331,7 +401,7 @@ func LPKeys() *C.char {
 func LPTraffic(path *C.char) *C.char {
 	lifecycle.Lock()
 	defer lifecycle.Unlock()
-	store, e := openTraffic(C.GoString(path))
+	store, e := trafficForPath(C.GoString(path))
 	if e != nil {
 		b, _ := json.Marshal(map[string]string{"error": e.Error()})
 		return C.CString(string(b))
@@ -340,18 +410,42 @@ func LPTraffic(path *C.char) *C.char {
 	return C.CString(string(b))
 }
 
+// Caller holds lifecycle. Reuse live counters without pinning an offline store.
+func trafficForPath(path string) (*trafficStore, error) {
+	if current != nil && current.history != nil && current.history.path == path {
+		return current.history, nil
+	}
+	return openTraffic(path)
+}
+
 //export LPFree
 func LPFree(p *C.char) { C.free(unsafe.Pointer(p)) }
 func main()            {}
 
 type meterWriter struct {
 	io.Writer
-	meter  func(int64, int64)
-	upload bool
+	meter     func(int64, int64)
+	upload    bool
+	profiler  *latencyProfiler
+	target    string
+	started   time.Time
+	firstByte *atomic.Bool
 }
 
 func (w meterWriter) Write(b []byte) (int, error) {
+	if w.profiler != nil && !w.upload && w.firstByte != nil && !w.firstByte.Load() && len(b) > 0 {
+		if w.firstByte.CompareAndSwap(false, true) {
+			w.profiler.recordTTFB(w.target, time.Since(w.started))
+		}
+	}
+	var t0 time.Time
+	if w.profiler != nil {
+		t0 = time.Now()
+	}
 	n, e := w.Writer.Write(b)
+	if w.profiler != nil {
+		w.profiler.recordRelayWrite(w.upload, w.target, time.Since(t0))
+	}
 	if w.meter != nil {
 		if w.upload {
 			w.meter(int64(n), 0)

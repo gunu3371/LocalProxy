@@ -109,7 +109,7 @@ func (s *service) udpAssociate(control net.Conn, host string, port int) {
 		return
 	}
 	defer s.untrack(relay)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.context())
 	a := &udpAssociation{service: s, relay: relay, peer: peer.AddrPort().Addr().Unmap(), port: port, ctx: ctx, cancel: cancel, flows: make(map[string]*udpFlow)}
 	defer a.close()
 	if _, e = control.Write(socksBound(relay.LocalAddr().(*net.UDPAddr))); e != nil {

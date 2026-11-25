@@ -21,7 +21,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) { LPStop(); completionHandler() }
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        if messageData == Data("status".utf8) { completionHandler?(usageSampler.statusEnvelope(Engine.status())); return }
+        if messageData == Data("status".utf8) || messageData == Data("status-history".utf8) {
+            completionHandler?(usageSampler.statusEnvelope(Engine.status(includeHistory: messageData == Data("status-history".utf8))))
+            return
+        }
         do {
             let config = try JSONDecoder().decode(ServerConfiguration.self, from: messageData)
             try Engine.configure(config)

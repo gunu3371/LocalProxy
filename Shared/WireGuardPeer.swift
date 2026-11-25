@@ -10,24 +10,47 @@ struct WireGuardPeerSnapshot {
 
     init(ipc: String = "", publicKey: String = "") {
         guard let key = Data(base64Encoded: publicKey), key.count == 32 else { return }
-        let expected = key.map { String(format: "%02x", $0) }.joined()
-        var matches = false
+        self = Self.snapshots(ipc: ipc)[key.base64EncodedString()] ?? Self()
+    }
+
+    // Parse once per sample, rather than scanning every peer for every client.
+    static func snapshots(ipc: String) -> [String: Self] {
+        var result: [String: Self] = [:]
+        var publicKey: String?
+        var peer = Self()
+        func save() { if let publicKey { result[publicKey] = peer } }
         for line in ipc.split(separator: "\n") {
             let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else { continue }
-            let name = String(pair[0]), value = String(pair[1])
-            if name == "public_key" { matches = value == expected; continue }
-            guard matches else { continue }
+            let name = pair[0], value = String(pair[1])
+            if name == "public_key" {
+                save()
+                peer = Self()
+                let hex = Array(value.utf8)
+                var bytes: [UInt8] = []
+                if hex.count == 64 {
+                    for offset in stride(from: 0, to: 64, by: 2) {
+                        guard let byte = UInt8(String(decoding: hex[offset...offset + 1], as: UTF8.self), radix: 16) else { break }
+                        bytes.append(byte)
+                    }
+                }
+                publicKey = bytes.count == 32 ? Data(bytes).base64EncodedString() : nil
+                continue
+            }
+            guard publicKey != nil else { continue }
             switch name {
-            case "endpoint": endpoint = value.isEmpty ? nil : value
+            case "endpoint": peer.endpoint = value.isEmpty ? nil : value
             case "last_handshake_time_sec":
-                if let seconds = TimeInterval(value), seconds.isFinite, seconds > 0 { lastHandshake = Date(timeIntervalSince1970: seconds) }
-            case "rx_bytes": receivedBytes = max(0, Int64(value) ?? 0)
-            case "tx_bytes": sentBytes = max(0, Int64(value) ?? 0)
+                if let seconds = TimeInterval(value), seconds.isFinite, seconds > 0 { peer.lastHandshake = Date(timeIntervalSince1970: seconds) }
+            case "rx_bytes": peer.receivedBytes = max(0, Int64(value) ?? 0)
+            case "tx_bytes": peer.sentBytes = max(0, Int64(value) ?? 0)
             default: break
             }
         }
+        save()
+        return result
     }
+
 }
 
 struct ExportInterface: Identifiable {

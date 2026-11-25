@@ -8,7 +8,7 @@ import (
 
 func socksReply(err error) byte {
 	switch {
-	case errors.Is(err, syscall.ENETUNREACH):
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.ENETDOWN):
 		return 3
 	case errors.Is(err, syscall.EHOSTUNREACH):
 		return 4

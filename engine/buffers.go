@@ -5,7 +5,7 @@ import (
 	"sync"
 )
 
-var tcpBuffers = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+var tcpBuffers = sync.Pool{New: func() any { b := make([]byte, 128*1024); return &b }}
 var udpBuffers = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
 
 // Hide WriterTo so the supplied pooled buffer is used on the TCP copy path.
