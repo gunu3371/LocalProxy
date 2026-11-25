@@ -57,7 +57,7 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 	g.stack.SetPromiscuousMode(1, true)
 	g.stack.SetSpoofing(1, true)
 	g.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
-	tf := tcp.NewForwarder(g.stack, 0, 128, func(r *tcp.ForwarderRequest) {
+	tf := tcp.NewForwarder(g.stack, 0, 512, func(r *tcp.ForwarderRequest) {
 		if !g.run(func() {
 			id := r.ID()
 			remote, e := s.dialContext(g.ctx, "tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))

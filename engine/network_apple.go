@@ -78,15 +78,91 @@ type networkRead struct {
 	final bool
 }
 
+var (
+	wellKnownNAT64Prefix = [12]byte{0x00, 0x64, 0xff, 0x9b}
+	nat64Mu              sync.RWMutex
+	nat64Prefix          = wellKnownNAT64Prefix
+	nat64Discovered      bool
+	nat64Gen             uint64
+)
+
+func currentNAT64Prefix() [12]byte {
+	nat64Mu.RLock()
+	p := nat64Prefix
+	nat64Mu.RUnlock()
+	return p
+}
+
+func formatNAT64Prefix(p [12]byte) string {
+	var b [16]byte
+	copy(b[:12], p[:])
+	return netip.AddrFrom16(b).String() + "/96"
+}
+
+// extractNAT64Prefix extracts the 96-bit NAT64 prefix from an RFC 7050
+// ipv4only.arpa AAAA response (ending in 192.0.0.170 or 192.0.0.171).
+func extractNAT64Prefix(addr netip.Addr) ([12]byte, bool) {
+	if !addr.Is6() || addr.Is4In6() {
+		return [12]byte{}, false
+	}
+	b := addr.As16()
+	if b[12] == 192 && b[13] == 0 && b[14] == 0 && (b[15] == 170 || b[15] == 171) {
+		var prefix [12]byte
+		copy(prefix[:], b[:12])
+		return prefix, true
+	}
+	return [12]byte{}, false
+}
+
+//export lpNetworkCellularNAT64Refresh
+func lpNetworkCellularNAT64Refresh(ifIndex C.uint32_t) {
+	nat64Mu.Lock()
+	nat64Gen++
+	gen := nat64Gen
+	nat64Mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		conn, err := dialNetworkFramework(ctx, "udp", "ipv4only.arpa:53", C.nw_interface_type_cellular)
+		if err != nil {
+			return
+		}
+		remote := conn.RemoteAddr()
+		conn.Close()
+		ua, ok := remote.(*net.UDPAddr)
+		if !ok || ua == nil {
+			return
+		}
+		addr, ok := netip.AddrFromSlice(ua.IP)
+		if !ok {
+			return
+		}
+		prefix, ok := extractNAT64Prefix(addr.Unmap())
+		if !ok {
+			return
+		}
+		nat64Mu.Lock()
+		if nat64Gen == gen && (prefix != nat64Prefix || !nat64Discovered) {
+			nat64Prefix = prefix
+			nat64Discovered = true
+			nat64Mu.Unlock()
+			logf("Cellular NAT64 prefix discovered: %s (if=%d)", formatNAT64Prefix(prefix), uint32(ifIndex))
+			return
+		}
+		nat64Mu.Unlock()
+	}()
+}
+
 func synthesizeNAT64(ip4 netip.Addr) netip.Addr {
+	return synthesizeNAT64WithPrefix(currentNAT64Prefix(), ip4)
+}
+
+func synthesizeNAT64WithPrefix(prefix [12]byte, ip4 netip.Addr) netip.Addr {
 	b := ip4.As4()
-	// RFC 6052 Well-Known Prefix 64:ff9b::/96.
-	return netip.AddrFrom16([16]byte{
-		0x00, 0x64, 0xff, 0x9b,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		b[0], b[1], b[2], b[3],
-	})
+	var out [16]byte
+	copy(out[:12], prefix[:])
+	copy(out[12:], b[:])
+	return netip.AddrFrom16(out)
 }
 
 func dialCellular(ctx context.Context, network, address string) (net.Conn, error) {
@@ -207,10 +283,17 @@ func probeCellularEgress() map[string]any {
 		return map[string]any{"ok": true, "ms": ms, "local": local}
 	}
 
+	nat64Mu.RLock()
+	prefixStr := formatNAT64Prefix(nat64Prefix)
+	discovered := nat64Discovered
+	nat64Mu.RUnlock()
+
 	results := map[string]any{
-		"monitor":       C.GoString(&monBuf[0]),
-		"cellularIndex": cellIdx,
-		"interfaces":    ifaces,
+		"monitor":         C.GoString(&monBuf[0]),
+		"cellularIndex":   cellIdx,
+		"nat64Prefix":     prefixStr,
+		"nat64Discovered": discovered,
+		"interfaces":      ifaces,
 		"nw_type_v4": runProbe(func(ctx context.Context) (net.Conn, error) {
 			return dialNetworkFramework(ctx, "tcp", "1.1.1.1:443", C.nw_interface_type_cellular)
 		}),
@@ -224,7 +307,7 @@ func probeCellularEgress() map[string]any {
 			return dialBoundCellularBSD(ctx, "tcp6", "[2606:4700:4700::1111]:443", cellIdx)
 		}),
 		"bsd_nat64_v4": runProbe(func(ctx context.Context) (net.Conn, error) {
-			return dialBoundCellularBSD(ctx, "tcp6", "[64:ff9b::1.1.1.1]:443", cellIdx)
+			return dialBoundCellularBSD(ctx, "tcp6", net.JoinHostPort(synthesizeNAT64(netip.MustParseAddr("1.1.1.1")).String(), "443"), cellIdx)
 		}),
 	}
 	return results
@@ -236,15 +319,117 @@ func cellularICMPOpener() func() (net.PacketConn, error) {
 }
 
 func listenCellularICMP() (net.PacketConn, error) {
-	index := C.lp_network_cellular_interface_index()
+	var index C.uint32_t
+	var hasV4, hasV6 C.bool
+	C.lp_network_cellular_caps(&index, &hasV4, &hasV6)
 	if index == 0 {
 		return nil, fmt.Errorf("cellular ICMP path unavailable: %w", syscall.ENETUNREACH)
+	}
+	if !bool(hasV4) && bool(hasV6) {
+		conn, err := listenBoundICMPv6(uint32(index))
+		if err != nil {
+			return nil, err
+		}
+		return &cellularICMPv6NAT64Conn{PacketConn: conn, interfaceIndex: index}, nil
 	}
 	conn, err := listenBoundICMP(uint32(index))
 	if err != nil {
 		return nil, err
 	}
 	return &cellularICMPConn{PacketConn: conn, interfaceIndex: index}, nil
+}
+
+type cellularICMPv6NAT64Conn struct {
+	net.PacketConn
+	interfaceIndex C.uint32_t
+}
+
+func (c *cellularICMPv6NAT64Conn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if c.interfaceIndex != C.lp_network_cellular_interface_index() {
+		return 0, syscall.ENETDOWN
+	}
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok || ua == nil {
+		return 0, os.ErrInvalid
+	}
+	ip4, ok := netip.AddrFromSlice(ua.IP)
+	if !ok || !ip4.Unmap().Is4() {
+		return 0, os.ErrInvalid
+	}
+	if len(b) < 8 || b[0] != 8 || b[1] != 0 {
+		return 0, os.ErrInvalid
+	}
+	// Translate ICMPv4 Echo Request (type=8) to ICMPv6 Echo Request (type=128).
+	out := make([]byte, len(b))
+	copy(out, b)
+	out[0] = 128
+	out[1] = 0
+	out[2] = 0
+	out[3] = 0
+	dst6 := synthesizeNAT64(ip4.Unmap())
+	return c.PacketConn.WriteTo(out, &net.UDPAddr{IP: dst6.AsSlice()})
+}
+
+func (c *cellularICMPv6NAT64Conn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err != nil {
+			return 0, nil, err
+		}
+		if n < 8 || p[0] != 129 || p[1] != 0 {
+			continue
+		}
+		var srcIP net.IP
+		switch a := addr.(type) {
+		case *net.UDPAddr:
+			srcIP = a.IP
+		case *net.IPAddr:
+			srcIP = a.IP
+		}
+		src6, ok := netip.AddrFromSlice(srcIP)
+		if !ok || !src6.Is6() || src6.Is4In6() {
+			continue
+		}
+		prefix := currentNAT64Prefix()
+		raw := src6.As16()
+		if [12]byte(raw[:12]) != prefix {
+			continue
+		}
+		// Translate ICMPv6 Echo Reply (type=129) back to ICMPv4 Echo Reply (type=0).
+		p[0] = 0
+		p[1] = 0
+		p[2] = 0
+		p[3] = 0
+		csum := internetChecksum(p[:n])
+		p[2] = byte(csum >> 8)
+		p[3] = byte(csum)
+		ip4 := net.IPv4(raw[12], raw[13], raw[14], raw[15])
+		return n, &net.UDPAddr{IP: ip4}, nil
+	}
+}
+
+func listenBoundICMPv6(interfaceIndex uint32) (net.PacketConn, error) {
+	if interfaceIndex == 0 {
+		return nil, syscall.ENETUNREACH
+	}
+	syscall.ForkLock.RLock()
+	fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMPV6)
+	if err == nil {
+		syscall.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return nil, os.NewSyscallError("socket (ICMPv6)", err)
+	}
+	file := os.NewFile(uintptr(fd), "bound IPv6 ICMP socket")
+	defer file.Close()
+	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, 125 /* IPV6_BOUND_IF */, int(interfaceIndex)); err != nil {
+		return nil, os.NewSyscallError("setsockopt IPV6_BOUND_IF (ICMPv6)", err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet6{}); err != nil {
+		return nil, os.NewSyscallError("bind (ICMPv6)", err)
+	}
+	return net.FilePacketConn(file)
 }
 
 type cellularICMPConn struct {

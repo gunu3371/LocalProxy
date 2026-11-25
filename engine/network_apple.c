@@ -133,8 +133,10 @@ void lp_network_monitor_cellular(void) {
     nw_path_monitor_set_queue(monitor, queue);
     dispatch_release(queue);
     __block bool available = false;
+    __block uint32_t prev_index = 0;
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
         bool was_available = available;
+        uint32_t old_index = prev_index;
         nw_path_status_t st = nw_path_get_status(path);
         available = st == nw_path_status_satisfied;
         __block uint32_t index = 0;
@@ -162,7 +164,13 @@ void lp_network_monitor_cellular(void) {
         atomic_store(&cellular_has_v4, v4);
         atomic_store(&cellular_has_v6, v6);
         atomic_store(&cellular_interface_index, index);
-        if (was_available && !available) lpNetworkCellularUnavailable();
+        prev_index = index;
+        if ((was_available && !available) || (old_index != 0 && index != 0 && old_index != index)) {
+            lpNetworkCellularUnavailable();
+        }
+        if (available && !v4 && v6 && (index != old_index || !was_available)) {
+            lpNetworkCellularNAT64Refresh(index);
+        }
     });
     nw_path_monitor_start(monitor);
 }

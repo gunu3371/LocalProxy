@@ -22,6 +22,19 @@ func TestSynthesizeNAT64(t *testing.T) {
 	if got != want {
 		t.Fatalf("synthesizeNAT64(1.1.1.1) = %s, want %s", got, want)
 	}
+	// RFC 7050 ipv4only.arpa (192.0.0.170 / 192.0.0.171) extraction
+	nsp, ok := extractNAT64Prefix(netip.MustParseAddr("2001:db8:64::c000:aa"))
+	if !ok {
+		t.Fatal("failed to extract NSP from 192.0.0.170")
+	}
+	gotNSP := synthesizeNAT64WithPrefix(nsp, netip.MustParseAddr("8.8.8.8"))
+	wantNSP := netip.MustParseAddr("2001:db8:64::808:808")
+	if gotNSP != wantNSP {
+		t.Fatalf("synthesizeNAT64WithPrefix = %s, want %s", gotNSP, wantNSP)
+	}
+	if _, ok := extractNAT64Prefix(netip.MustParseAddr("2001:db8:64::101:101")); ok {
+		t.Fatal("unexpectedly extracted prefix from non-ipv4only.arpa address")
+	}
 }
 
 func TestBoundICMPSocket(t *testing.T) {
