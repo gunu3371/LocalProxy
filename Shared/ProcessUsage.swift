@@ -1,12 +1,12 @@
 import Foundation
 import Darwin
 
-struct ProcessUsage: Codable {
+struct ProcessUsage: Codable, Equatable, Sendable {
     var cpuPercent: Double?
     var memoryBytes: UInt64?
     var measuredAt: Date
 }
-final class ProcessUsageSampler {
+final class ProcessUsageSampler: @unchecked Sendable {
     private let lock = NSLock()
     private var previous: (wall: Double, cpu: Double)?
     func sample() -> ProcessUsage {

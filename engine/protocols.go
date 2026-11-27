@@ -20,6 +20,9 @@ func (s *service) configure(cfg Config) error {
 		if s.wg != nil && s.tun.mtu != mtu {
 			return fmt.Errorf("stop WireGuard before changing MTU")
 		}
+		if s.wg != nil && s.tun.dns.config != cfg.DNSForwarding {
+			return fmt.Errorf("stop WireGuard before changing DNS forwarding")
+		}
 	}
 	if enabled(cfg.EnableWireGuard) && s.wg == nil {
 		if e := s.startWireGuard(cfg); e != nil {
@@ -76,7 +79,7 @@ func (s *service) startWireGuard(cfg Config) error {
 	if e != nil {
 		return e
 	}
-	t, e := newGateway(s, mtu)
+	t, e := newGateway(s, mtu, cfg.DNSForwarding)
 	if e != nil {
 		return e
 	}

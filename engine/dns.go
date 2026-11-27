@@ -1,0 +1,829 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+const (
+	dnsMediaType        = "application/dns-message"
+	dnsHeaderSize       = 12
+	dnsMessageMax       = 65535
+	dnsUDPQueryMax      = 4096
+	dnsTimeout          = 5 * time.Second
+	dnsUDPIdle          = 3 * time.Second
+	dnsTCPIdle          = 60 * time.Second
+	dnsPerConnInFlight  = 16
+	dnsDoTMaxIdleConns  = 4
+	dnsDoTIdleTimeout   = 30 * time.Second
+	dnsErrorLogInterval = 2 * time.Second
+	dnsRecentQueryMax   = 5
+)
+
+var dnsUDPBuffers = sync.Pool{New: func() any { b := make([]byte, dnsUDPQueryMax); return &b }}
+
+type DNSConfig struct {
+	Mode     string
+	Endpoint string
+}
+
+type dotIdleConn struct {
+	conn     *tls.Conn
+	lastUsed time.Time
+}
+
+type DNSQueryLog struct {
+	ID        uint64 `json:"id"`
+	Domain    string `json:"domain"`
+	Type      string `json:"type"`
+	RCode     string `json:"rcode"`
+	Cached    bool   `json:"cached"`
+	LatencyMs int64  `json:"latencyMs"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+type DNSStatus struct {
+	Mode          string        `json:"mode"`
+	Endpoint      string        `json:"endpoint"`
+	Queries       int64         `json:"queries"`
+	CacheHits     int64         `json:"cacheHits"`
+	Errors        int64         `json:"errors"`
+	CacheEntries  int           `json:"cacheEntries"`
+	HostMappings  int           `json:"hostMappings"`
+	RecentQueries []DNSQueryLog `json:"recentQueries,omitempty"`
+}
+
+type dnsForwarder struct {
+	config      DNSConfig
+	dial        func(context.Context, string, string) (net.Conn, error)
+	addr        string
+	tls         *tls.Config
+	http        *http.Client
+	pending     chan struct{}
+	cache       *dnsCache
+	hosts       *dnsHostTable
+	queries     atomic.Int64
+	cacheHits   atomic.Int64
+	errCount    atomic.Int64
+	recentMu    sync.Mutex
+	recent      []DNSQueryLog
+	nextQueryID uint64
+	dotMu       sync.Mutex
+	dotIdle     []dotIdleConn
+	dotClosed   bool
+	lastErrLog  atomic.Int64
+}
+
+func (f *dnsForwarder) stats() DNSStatus {
+	f.recentMu.Lock()
+	recent := append([]DNSQueryLog(nil), f.recent...)
+	f.recentMu.Unlock()
+	return DNSStatus{
+		Mode:          f.config.Mode,
+		Endpoint:      f.addr,
+		Queries:       f.queries.Load(),
+		CacheHits:     f.cacheHits.Load(),
+		Errors:        f.errCount.Load(),
+		CacheEntries:  f.cache.len(),
+		HostMappings:  f.hosts.len(),
+		RecentQueries: recent,
+	}
+}
+
+func (f *dnsForwarder) recordQuery(questions []dnsmessage.Question, rcode dnsmessage.RCode, cached bool, latencyMs int64) {
+	if len(questions) == 0 {
+		return
+	}
+	q := questions[0]
+	domain := strings.TrimSuffix(q.Name.String(), ".")
+	if domain == "" {
+		domain = "."
+	}
+	f.recentMu.Lock()
+	f.nextQueryID++
+	entry := DNSQueryLog{
+		ID:        f.nextQueryID,
+		Domain:    domain,
+		Type:      dnsTypeString(q.Type),
+		RCode:     dnsRCodeString(rcode),
+		Cached:    cached,
+		LatencyMs: latencyMs,
+		Timestamp: time.Now().Unix(),
+	}
+	f.recent = append([]DNSQueryLog{entry}, f.recent...)
+	if len(f.recent) > dnsRecentQueryMax {
+		f.recent = f.recent[:dnsRecentQueryMax]
+	}
+	f.recentMu.Unlock()
+}
+
+func dnsTypeString(t dnsmessage.Type) string {
+	switch t {
+	case dnsmessage.TypeA:
+		return "A"
+	case dnsmessage.TypeAAAA:
+		return "AAAA"
+	case dnsmessage.TypeCNAME:
+		return "CNAME"
+	case dnsmessage.TypeMX:
+		return "MX"
+	case dnsmessage.TypeNS:
+		return "NS"
+	case dnsmessage.TypePTR:
+		return "PTR"
+	case dnsmessage.TypeSOA:
+		return "SOA"
+	case dnsmessage.TypeSRV:
+		return "SRV"
+	case dnsmessage.TypeTXT:
+		return "TXT"
+	case 65:
+		return "HTTPS"
+	case 64:
+		return "SVCB"
+	default:
+		return fmt.Sprintf("TYPE(%d)", t)
+	}
+}
+
+func newDNSForwarder(config DNSConfig, dial func(context.Context, string, string) (net.Conn, error)) (*dnsForwarder, error) {
+	f := &dnsForwarder{config: config, dial: dial}
+	endpoint := strings.TrimSpace(config.Endpoint)
+	switch config.Mode {
+	case "":
+		return f, nil
+	case "doh":
+		u, err := url.Parse(endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.Contains(endpoint, "#") {
+			return nil, errors.New("DoH requires an HTTPS DNS endpoint URL")
+		}
+		if portStr := u.Port(); portStr != "" {
+			p, err := strconv.Atoi(portStr)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, errors.New("invalid DoH URL port")
+			}
+		}
+		f.addr = u.String()
+		f.http = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
+					defer cancel()
+					return dial(ctx, network, address)
+				},
+				ForceAttemptHTTP2:   true,
+				DisableCompression:  true,
+				TLSHandshakeTimeout: dnsTimeout,
+				IdleConnTimeout:     30 * time.Second,
+				MaxIdleConns:        4,
+				MaxIdleConnsPerHost: 4,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	case "plain", "dot":
+		port := "53"
+		if config.Mode == "dot" {
+			port = "853"
+		}
+		host, address, err := dnsServerAddress(endpoint, port)
+		if err != nil {
+			return nil, err
+		}
+		f.addr = address
+		if config.Mode == "dot" {
+			f.tls = &tls.Config{ServerName: strings.TrimSuffix(host, "."), MinVersion: tls.VersionTLS12}
+		}
+	default:
+		return nil, errors.New("unknown DNS forwarding mode")
+	}
+	f.pending = make(chan struct{}, 128)
+	f.cache = newDNSCache()
+	f.hosts = newDNSHostTable()
+	return f, nil
+}
+
+func (f *dnsForwarder) close() {
+	if f == nil {
+		return
+	}
+	if f.http != nil {
+		f.http.CloseIdleConnections()
+	}
+	f.dotMu.Lock()
+	f.dotClosed = true
+	idle := f.dotIdle
+	f.dotIdle = nil
+	f.dotMu.Unlock()
+	for _, entry := range idle {
+		entry.conn.Close()
+	}
+}
+
+func (f *dnsForwarder) logError(err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := f.lastErrLog.Load()
+	if now-prev < dnsErrorLogInterval.Nanoseconds() {
+		return
+	}
+	if f.lastErrLog.CompareAndSwap(prev, now) {
+		logf("DNS (%s): %v", f.config.Mode, err)
+	}
+}
+
+func dnsServerAddress(endpoint, port string) (string, string, error) {
+	host := endpoint
+	if ip, err := netip.ParseAddr(endpoint); err == nil {
+		host = ip.String()
+	} else if strings.ContainsAny(endpoint, ":[]") {
+		var err error
+		host, port, err = net.SplitHostPort(endpoint)
+		if err != nil {
+			return "", "", errors.New("enter a DNS hostname or IP, with [IPv6]:port for an IPv6 custom port")
+		}
+	}
+	p, err := strconv.Atoi(port)
+	if host == "" || strings.ContainsAny(host, " /?#@[]\t\r\n") || err != nil || p < 1 || p > 65535 {
+		return "", "", errors.New("invalid DNS server address or port")
+	}
+	return host, net.JoinHostPort(host, strconv.Itoa(p)), nil
+}
+
+func (f *dnsForwarder) intercepts(port uint16) bool {
+	return port == 53 && f.config.Mode != ""
+}
+
+func (g *gateway) serveDNS(s *service, c net.Conn, id stack.TransportEndpointID, network string) {
+	stop := context.AfterFunc(g.ctx, func() { c.Close() })
+	defer stop()
+	peer, target := id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), "53")
+	clientKey := s.peerIdentity(peer)
+	endFlow := s.beginFlow(peer, target, network)
+	defer endFlow()
+	meter, release := s.meter(peer, target)
+	defer release()
+
+	isTCP := network == "TCP"
+	idle := dnsUDPIdle
+	frameOverhead := 0
+	var buf []byte
+	if isTCP {
+		idle = dnsTCPIdle
+		frameOverhead = 2
+	} else {
+		pooled := dnsUDPBuffers.Get().(*[]byte)
+		defer dnsUDPBuffers.Put(pooled)
+		buf = *pooled
+	}
+
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, dnsPerConnInFlight)
+	defer wg.Wait()
+
+	for g.ctx.Err() == nil {
+		c.SetReadDeadline(time.Now().Add(idle))
+		var query []byte
+		if isTCP {
+			var err error
+			query, err = readDNSFrame(c, nil)
+			if err != nil {
+				return
+			}
+		} else {
+			n, err := c.Read(buf)
+			if err != nil {
+				return
+			}
+			query = bytes.Clone(buf[:n])
+		}
+		meter(int64(len(query)+frameOverhead), 0)
+
+		select {
+		case sem <- struct{}{}:
+		case <-g.done:
+			return
+		}
+		wg.Add(1)
+		go func(q []byte) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			reply := g.dns.answer(g.ctx, q, isTCP, g.mtu-48)
+			if len(reply) == 0 {
+				return
+			}
+			g.dns.hosts.recordResponse(clientKey, reply)
+			writeMu.Lock()
+			c.SetWriteDeadline(time.Now().Add(dnsTimeout))
+			var err error
+			if isTCP {
+				err = writeDNSFrame(c, reply)
+			} else {
+				_, err = c.Write(reply)
+			}
+			writeMu.Unlock()
+			if err != nil {
+				c.Close()
+				return
+			}
+			meter(0, int64(len(reply)+frameOverhead))
+		}(query)
+	}
+}
+
+func (f *dnsForwarder) answer(ctx context.Context, query []byte, isTCP bool, mtuPayload int) []byte {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(query)
+	if err != nil || header.Response {
+		return nil
+	}
+	questions, err := parser.AllQuestions()
+	if err != nil {
+		return nil
+	}
+	udpLimit := 0
+	if !isTCP {
+		udpLimit = min(dnsUDPSize(&parser), mtuPayload)
+	}
+
+	f.queries.Add(1)
+	t0 := time.Now()
+	cached := false
+	var response []byte
+	var responseHeader dnsmessage.Header
+	if hit, hitHeader, ok := f.cache.get(header, questions); ok {
+		f.cacheHits.Add(1)
+		cached = true
+		response, responseHeader, err = hit, hitHeader, nil
+	} else {
+		response, responseHeader, err = f.exchange(ctx, query, isTCP, udpLimit, header, questions)
+		if err == nil {
+			f.cache.put(header, questions, responseHeader, response)
+		}
+	}
+	elapsedMs := time.Since(t0).Milliseconds()
+	if err != nil {
+		f.errCount.Add(1)
+		f.recordQuery(questions, dnsmessage.RCodeServerFailure, false, elapsedMs)
+		if ctx.Err() == nil {
+			f.logError(err)
+		}
+		header.Response = true
+		header.Authoritative = false
+		header.Truncated = false
+		header.RecursionAvailable = true
+		header.AuthenticData = false
+		header.RCode = dnsmessage.RCodeServerFailure
+		responseHeader = header
+	} else {
+		f.recordQuery(questions, responseHeader.RCode, cached, elapsedMs)
+		if isTCP || len(response) <= udpLimit {
+			return response
+		}
+		responseHeader.Truncated = true
+		responseHeader.AuthenticData = false
+	}
+
+	msg := dnsmessage.Message{Header: responseHeader, Questions: questions}
+	response, _ = msg.Pack()
+	if !isTCP && len(response) > udpLimit {
+		msg.Questions = nil
+		msg.Truncated = true
+		response, _ = msg.Pack()
+	}
+	return response
+}
+
+func dnsUDPSize(p *dnsmessage.Parser) int {
+	const defaultSize = 512
+	if p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return defaultSize
+	}
+	for {
+		h, err := p.AdditionalHeader()
+		if err != nil {
+			return defaultSize
+		}
+		if h.Type == dnsmessage.TypeOPT {
+			return max(defaultSize, int(h.Class))
+		}
+		if p.SkipAdditional() != nil {
+			return defaultSize
+		}
+	}
+}
+
+func (f *dnsForwarder) exchange(ctx context.Context, query []byte, isTCP bool, udpLimit int, header dnsmessage.Header, questions []dnsmessage.Question) ([]byte, dnsmessage.Header, error) {
+	select {
+	case f.pending <- struct{}{}:
+		defer func() { <-f.pending }()
+	default:
+		return nil, dnsmessage.Header{}, errors.New("DNS forwarding capacity reached")
+	}
+	ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
+	defer cancel()
+
+	var response []byte
+	var err error
+	switch f.config.Mode {
+	case "doh":
+		response, err = f.exchangeHTTPS(ctx, query)
+	case "dot":
+		response, err = f.exchangeDoT(ctx, query)
+	case "plain":
+		network := "udp"
+		if isTCP {
+			network = "tcp"
+		}
+		response, err = f.exchangeSocket(ctx, network, query)
+	}
+	if err != nil {
+		return nil, dnsmessage.Header{}, err
+	}
+	responseHeader, err := validateDNSReply(response, header, questions)
+	if err == nil && f.config.Mode == "plain" && !isTCP && responseHeader.Truncated && udpLimit > 512 {
+		full, retryErr := f.exchangeSocket(ctx, "tcp", query)
+		if retryErr == nil {
+			fullHeader, retryErr := validateDNSReply(full, header, questions)
+			if retryErr == nil {
+				return full, fullHeader, nil
+			}
+		}
+	}
+	return response, responseHeader, err
+}
+
+func validateDNSReply(response []byte, query dnsmessage.Header, questions []dnsmessage.Question) (dnsmessage.Header, error) {
+	var p dnsmessage.Parser
+	header, err := p.Start(response)
+	if err != nil || !header.Response || header.ID != query.ID || header.OpCode != query.OpCode {
+		return header, errors.New("DNS response header does not match query")
+	}
+	first, err := p.Question()
+	if err == dnsmessage.ErrSectionDone {
+		if len(questions) == 0 ||
+			header.RCode == dnsmessage.RCodeFormatError ||
+			header.RCode == dnsmessage.RCodeNotImplemented ||
+			header.RCode == dnsmessage.RCodeRefused {
+			return header, nil
+		}
+		return header, errors.New("DNS response question does not match query")
+	}
+	if err != nil || len(questions) == 0 {
+		return header, errors.New("DNS response question does not match query")
+	}
+	if !dnsQuestionEqual(questions[0], first) {
+		return header, errors.New("DNS response question does not match query")
+	}
+	for _, q := range questions[1:] {
+		got, err := p.Question()
+		if err != nil || !dnsQuestionEqual(q, got) {
+			return header, errors.New("DNS response question does not match query")
+		}
+	}
+	if _, err := p.Question(); err != dnsmessage.ErrSectionDone {
+		return header, errors.New("unexpected DNS response question")
+	}
+	return header, nil
+}
+
+func dnsQuestionEqual(a, b dnsmessage.Question) bool {
+	return a.Type == b.Type && a.Class == b.Class && strings.EqualFold(a.Name.String(), b.Name.String())
+}
+
+func (f *dnsForwarder) exchangeHTTPS(ctx context.Context, query []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.addr, bytes.NewReader(query))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", dnsMediaType)
+	req.Header.Set("Content-Type", dnsMediaType)
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != http.StatusOK || mediaType != dnsMediaType {
+		return nil, fmt.Errorf("invalid DoH response (HTTP %d)", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, dnsMessageMax+1))
+	if len(b) > dnsMessageMax {
+		return nil, errors.New("DoH response exceeds DNS message size")
+	}
+	return b, err
+}
+
+func (f *dnsForwarder) getDoTConn() *tls.Conn {
+	f.dotMu.Lock()
+	defer f.dotMu.Unlock()
+	now := time.Now()
+	for len(f.dotIdle) > 0 {
+		last := f.dotIdle[len(f.dotIdle)-1]
+		f.dotIdle = f.dotIdle[:len(f.dotIdle)-1]
+		if now.Sub(last.lastUsed) < dnsDoTIdleTimeout {
+			return last.conn
+		}
+		last.conn.Close()
+	}
+	return nil
+}
+
+func (f *dnsForwarder) putDoTConn(conn *tls.Conn) {
+	f.dotMu.Lock()
+	if f.dotClosed || len(f.dotIdle) >= dnsDoTMaxIdleConns {
+		f.dotMu.Unlock()
+		conn.Close()
+		return
+	}
+	f.dotIdle = append(f.dotIdle, dotIdleConn{conn: conn, lastUsed: time.Now()})
+	f.dotMu.Unlock()
+}
+
+func (f *dnsForwarder) exchangeDoT(ctx context.Context, query []byte) ([]byte, error) {
+	if conn := f.getDoTConn(); conn != nil {
+		reply, err := f.exchangeDoTConn(ctx, conn, query)
+		if err == nil {
+			return reply, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	c, err := f.dial(ctx, "tcp", f.addr)
+	if err != nil {
+		return nil, err
+	}
+	secure := tls.Client(c, f.tls)
+	stop := context.AfterFunc(ctx, func() { secure.Close() })
+	if err := secure.HandshakeContext(ctx); err != nil {
+		stop()
+		secure.Close()
+		return nil, err
+	}
+	if !stop() {
+		secure.Close()
+		return nil, ctx.Err()
+	}
+	return f.exchangeDoTConn(ctx, secure, query)
+}
+
+func (f *dnsForwarder) exchangeDoTConn(ctx context.Context, conn *tls.Conn, query []byte) ([]byte, error) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	if err := writeDNSFrame(conn, query); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	reply, err := readDNSFrame(conn, nil)
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	if !stop() {
+		conn.Close()
+		return reply, nil
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return reply, nil
+	}
+	f.putDoTConn(conn)
+	return reply, nil
+}
+
+func (f *dnsForwarder) exchangeSocket(ctx context.Context, network string, query []byte) ([]byte, error) {
+	c, err := f.dial(ctx, network, f.addr)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	if err := c.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+
+	if network == "udp" {
+		if _, err := c.Write(query); err != nil {
+			return nil, err
+		}
+		pooled := udpBuffers.Get().(*[]byte)
+		defer udpBuffers.Put(pooled)
+		n, err := c.Read(*pooled)
+		return bytes.Clone((*pooled)[:n]), err
+	}
+	if err := writeDNSFrame(c, query); err != nil {
+		return nil, err
+	}
+	return readDNSFrame(c, nil)
+}
+
+func readDNSFrame(r io.Reader, scratch []byte) ([]byte, error) {
+	var size [2]byte
+	if _, err := io.ReadFull(r, size[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if n < dnsHeaderSize {
+		return nil, errors.New("invalid DNS frame size")
+	}
+	if len(scratch) < n {
+		scratch = make([]byte, n)
+	}
+	_, err := io.ReadFull(r, scratch[:n])
+	return scratch[:n], err
+}
+
+func writeDNSFrame(w io.Writer, message []byte) error {
+	if len(message) > dnsMessageMax {
+		return errors.New("DNS message exceeds maximum frame size")
+	}
+	frame := make([]byte, 2+len(message))
+	binary.BigEndian.PutUint16(frame, uint16(len(message)))
+	copy(frame[2:], message)
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+const defaultDNSTestDomain = "google.com"
+
+type DNSTestRequest struct {
+	Mode         string
+	Endpoint     string
+	Domain       string
+	CellularOnly bool
+}
+
+type DNSTestResult struct {
+	OK        bool     `json:"ok"`
+	Domain    string   `json:"domain"`
+	RCode     string   `json:"rcode,omitempty"`
+	Addresses []string `json:"addresses,omitempty"`
+	LatencyMs int64    `json:"latencyMs"`
+	Error     string   `json:"error,omitempty"`
+}
+
+func normalizeTestDomain(raw string) (string, dnsmessage.Name, error) {
+	domain := strings.TrimSpace(raw)
+	if domain == "" {
+		domain = defaultDNSTestDomain
+	}
+	display := strings.TrimSuffix(domain, ".")
+	if display == "" || strings.ContainsAny(display, " /?#@:\t\r\n") {
+		return display, dnsmessage.Name{}, errors.New("invalid test domain name")
+	}
+	name, err := dnsmessage.NewName(display + ".")
+	if err != nil {
+		return display, dnsmessage.Name{}, fmt.Errorf("invalid test domain: %w", err)
+	}
+	return display, name, nil
+}
+
+func dnsRCodeString(code dnsmessage.RCode) string {
+	switch code {
+	case dnsmessage.RCodeSuccess:
+		return "NOERROR"
+	case dnsmessage.RCodeFormatError:
+		return "FORMERR"
+	case dnsmessage.RCodeServerFailure:
+		return "SERVFAIL"
+	case dnsmessage.RCodeNameError:
+		return "NXDOMAIN"
+	case dnsmessage.RCodeNotImplemented:
+		return "NOTIMP"
+	case dnsmessage.RCodeRefused:
+		return "REFUSED"
+	default:
+		return fmt.Sprintf("RCODE(%d)", code)
+	}
+}
+
+func testDNS(ctx context.Context, req DNSTestRequest) DNSTestResult {
+	s := &service{cellularOnly: req.CellularOnly, profiler: newLatencyProfiler()}
+	s.dialer.Timeout = dnsTimeout
+	return testDNSWithDialer(ctx, req, s.dialContext)
+}
+
+func testDNSWithDialer(ctx context.Context, req DNSTestRequest, dial func(context.Context, string, string) (net.Conn, error)) DNSTestResult {
+	domain, name, err := normalizeTestDomain(req.Domain)
+	if err != nil {
+		return DNSTestResult{Domain: domain, Error: err.Error()}
+	}
+	if req.Mode == "" || req.Mode == "off" {
+		return DNSTestResult{Domain: domain, Error: "select a DNS forwarding mode"}
+	}
+	f, err := newDNSForwarder(DNSConfig{Mode: req.Mode, Endpoint: req.Endpoint}, dial)
+	if err != nil {
+		return DNSTestResult{Domain: domain, Error: err.Error()}
+	}
+	defer f.close()
+	return testDNSForwarder(ctx, f, domain, name)
+}
+
+func testDNSForwarder(ctx context.Context, f *dnsForwarder, domain string, name dnsmessage.Name) DNSTestResult {
+	var idBytes [2]byte
+	_, _ = rand.Read(idBytes[:])
+	header := dnsmessage.Header{
+		ID:               binary.BigEndian.Uint16(idBytes[:]),
+		RecursionDesired: true,
+	}
+	questions := []dnsmessage.Question{{
+		Name:  name,
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}}
+	msg := dnsmessage.Message{
+		Header:    header,
+		Questions: questions,
+		Additionals: []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Class: dnsmessage.Class(1232)},
+			Body:   &dnsmessage.OPTResource{},
+		}},
+	}
+	query, err := msg.Pack()
+	if err != nil {
+		return DNSTestResult{Domain: domain, Error: err.Error()}
+	}
+
+	t0 := time.Now()
+	response, respHeader, err := f.exchange(ctx, query, false, 1232, header, questions)
+	elapsed := time.Since(t0).Milliseconds()
+	if err != nil {
+		return DNSTestResult{Domain: domain, LatencyMs: elapsed, Error: err.Error()}
+	}
+
+	var p dnsmessage.Parser
+	if _, err := p.Start(response); err != nil {
+		return DNSTestResult{Domain: domain, LatencyMs: elapsed, Error: err.Error()}
+	}
+	_ = p.SkipAllQuestions()
+	var addrs []string
+	var cnames []string
+	for {
+		ah, err := p.AnswerHeader()
+		if err != nil {
+			break
+		}
+		switch ah.Type {
+		case dnsmessage.TypeA:
+			if r, err := p.AResource(); err == nil {
+				addrs = append(addrs, netip.AddrFrom4(r.A).String())
+			}
+		case dnsmessage.TypeAAAA:
+			if r, err := p.AAAAResource(); err == nil {
+				addrs = append(addrs, netip.AddrFrom16(r.AAAA).String())
+			}
+		case dnsmessage.TypeCNAME:
+			if r, err := p.CNAMEResource(); err == nil {
+				cnames = append(cnames, strings.TrimSuffix(r.CNAME.String(), "."))
+			}
+		default:
+			if p.SkipAnswer() != nil {
+				break
+			}
+		}
+	}
+	if len(addrs) == 0 && len(cnames) > 0 {
+		addrs = cnames
+	}
+	return DNSTestResult{
+		OK:        true,
+		Domain:    domain,
+		RCode:     dnsRCodeString(respHeader.RCode),
+		Addresses: addrs,
+		LatencyMs: elapsed,
+	}
+}

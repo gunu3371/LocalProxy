@@ -27,6 +27,7 @@ const tunQueueCapacity = 1024
 
 type gateway struct {
 	echo     *echoRelay
+	dns      *dnsForwarder
 	ep       *channel.Endpoint
 	stack    *stack.Stack
 	profiler *latencyProfiler
@@ -41,9 +42,13 @@ type gateway struct {
 	packetMu sync.RWMutex
 }
 
-func newGateway(s *service, mtu int) (*gateway, error) {
+func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
+	dns, err := newDNSForwarder(dnsConfig, s.dialContext)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	g := &gateway{ep: channel.New(tunQueueCapacity, uint32(mtu), ""), profiler: s.profiler, events: make(chan tun.Event, 1), ctx: ctx, cancel: cancel, done: ctx.Done(), mtu: mtu}
+	g := &gateway{dns: dns, ep: channel.New(tunQueueCapacity, uint32(mtu), ""), profiler: s.profiler, events: make(chan tun.Event, 1), ctx: ctx, cancel: cancel, done: ctx.Done(), mtu: mtu}
 	g.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolCUBIC, udp.NewProtocol}})
 	maxRTO := tcpip.TCPMaxRTOOption(30 * time.Second)
 	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); e != nil {
@@ -60,21 +65,24 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 	tf := tcp.NewForwarder(g.stack, 0, 512, func(r *tcp.ForwarderRequest) {
 		if !g.run(func() {
 			id := r.ID()
+			if g.dns.intercepts(id.LocalPort) {
+				if c := acceptGatewayTCP(r); c != nil && s.trackKind(c, "wireguard") {
+					defer s.untrack(c)
+					g.serveDNS(s, c, id, "TCP")
+				}
+				return
+			}
 			remote, e := s.dialContext(g.ctx, "tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
 			if e != nil {
 				r.Complete(true)
 				logf("TCP: %v", e)
 				return
 			}
-			var wq waiter.Queue
-			ep, te := r.CreateEndpoint(&wq)
-			if te != nil {
+			c := acceptGatewayTCP(r)
+			if c == nil {
 				remote.Close()
-				r.Complete(true)
 				return
 			}
-			r.Complete(false)
-			c := gonet.NewTCPConn(&wq, ep)
 			if !s.trackKind(c, "wireguard") {
 				remote.Close()
 				return
@@ -86,9 +94,13 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 				return
 			default:
 			}
-			endFlow := s.beginFlow(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)), "TCP")
+			peer := id.RemoteAddress.String()
+			ip := id.LocalAddress.String()
+			target := net.JoinHostPort(ip, fmt.Sprint(id.LocalPort))
+			flowDest, meterHost := g.resolveDestination(s, peer, ip, target)
+			endFlow := s.beginFlow(peer, flowDest, "TCP")
 			defer endFlow()
-			meter, release := s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			meter, release := s.meterHost(peer, meterHost)
 			defer release()
 			s.relayMetered(c, remote, meter)
 		}) {
@@ -109,6 +121,10 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 		}
 		if !g.run(func() {
 			defer s.untrack(c)
+			if g.dns.intercepts(id.LocalPort) {
+				g.serveDNS(s, c, id, "UDP")
+				return
+			}
 			remote, e := s.dialContext(g.ctx, "udp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
 			if e != nil {
 				if s.cellularOnly && !errors.Is(e, errNonPublicCellular) {
@@ -125,10 +141,14 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 				return
 			default:
 			}
-			endFlow := s.beginFlow(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)), "UDP")
+			peer := id.RemoteAddress.String()
+			ip := id.LocalAddress.String()
+			target := net.JoinHostPort(ip, fmt.Sprint(id.LocalPort))
+			flowDest, meterHost := g.resolveDestination(s, peer, ip, target)
+			endFlow := s.beginFlow(peer, flowDest, "UDP")
 			defer endFlow()
 			done := make(chan struct{})
-			meter, release := s.meter(id.RemoteAddress.String(), net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			meter, release := s.meterHost(peer, meterHost)
 			defer release()
 			copyPackets := func(dst, src net.Conn, upload bool) {
 				pooled := udpBuffers.Get().(*[]byte)
@@ -165,6 +185,26 @@ func newGateway(s *service, mtu int) (*gateway, error) {
 	g.events <- tun.EventUp
 	return g, nil
 }
+
+func (g *gateway) resolveDestination(s *service, peer, ip, target string) (flowDest, meterHost string) {
+	if g.dns != nil && g.dns.hosts != nil {
+		if domain := g.dns.hosts.lookup(s.peerIdentity(peer), ip); domain != "" {
+			return domain + " (" + target + ")", domain
+		}
+	}
+	return target, ip
+}
+
+func acceptGatewayTCP(r *tcp.ForwarderRequest) *gonet.TCPConn {
+	var wq waiter.Queue
+	ep, err := r.CreateEndpoint(&wq)
+	r.Complete(err != nil)
+	if err != nil {
+		return nil
+	}
+	return gonet.NewTCPConn(&wq, ep)
+}
+
 func (g *gateway) File() *os.File           { return nil }
 func (g *gateway) Name() (string, error)    { return "LocalProxy", nil }
 func (g *gateway) MTU() (int, error)        { return g.mtu, nil }
@@ -271,6 +311,9 @@ func (g *gateway) Close() error {
 		g.stack.Close()
 		g.ep.Close()
 		g.workers.Wait()
+		if g.dns != nil {
+			g.dns.close()
+		}
 		// Wait also removes NICs and releases their routes and endpoint state.
 		g.stack.Wait()
 		close(g.events)

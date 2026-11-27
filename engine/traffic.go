@@ -218,14 +218,28 @@ func (s *trafficStore) flush() (err error) {
 	}
 	return os.Rename(temp, s.path)
 }
-func (s *service) meter(clientIP, destination string) (func(int64, int64), func()) {
+func (s *service) peerIdentity(clientIP string) string {
 	s.mu.Lock()
 	key := s.peerIdentities[clientIP]
 	s.mu.Unlock()
+	if key == "" {
+		return clientIP
+	}
+	return key
+}
+
+func (s *service) meter(clientIP, destination string) (func(int64, int64), func()) {
 	host, _, e := net.SplitHostPort(destination)
 	if e != nil {
 		host = destination
 	}
+	return s.meterHost(clientIP, host)
+}
+
+func (s *service) meterHost(clientIP, host string) (func(int64, int64), func()) {
+	s.mu.Lock()
+	key := s.peerIdentities[clientIP]
+	s.mu.Unlock()
 	counter := s.history.counter(key, host)
 	return counter.add, counter.release
 }

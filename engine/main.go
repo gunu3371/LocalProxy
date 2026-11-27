@@ -32,6 +32,7 @@ type Config struct {
 	Peers           []PeerConfig
 	WireGuardPort   int
 	WireGuardMTU    int
+	DNSForwarding   DNSConfig
 	SOCKSPort       int
 	EnableWireGuard *bool
 	EnableSOCKS     *bool
@@ -368,6 +369,9 @@ func statusSnapshot(includeTraffic bool) map[string]any {
 	if current != nil && current.debug != nil {
 		status["debug"] = map[string]any{"port": current.debug.port, "token": current.debug.token}
 	}
+	if current != nil && current.tun != nil && current.tun.dns != nil && current.tun.dns.config.Mode != "" {
+		status["dns"] = current.tun.dns.stats()
+	}
 	if includeTraffic {
 		traffic := make([]TrafficRecord, 0)
 		if current != nil {
@@ -407,6 +411,19 @@ func LPTraffic(path *C.char) *C.char {
 		return C.CString(string(b))
 	}
 	b, _ := json.Marshal(store.snapshot())
+	return C.CString(string(b))
+}
+
+//export LPTestDNS
+func LPTestDNS(raw *C.char) *C.char {
+	var req DNSTestRequest
+	if e := json.Unmarshal([]byte(C.GoString(raw)), &req); e != nil {
+		b, _ := json.Marshal(DNSTestResult{Error: e.Error()})
+		return C.CString(string(b))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout+time.Second)
+	defer cancel()
+	b, _ := json.Marshal(testDNS(ctx, req))
 	return C.CString(string(b))
 }
 

@@ -30,7 +30,7 @@ func TestGatewayTCPMaxRetransmissionTimeout(t *testing.T) {
 
 func hotpathGateway(t testing.TB, mtu int) *gateway {
 	t.Helper()
-	g, err := newGateway(&service{}, mtu)
+	g, err := newGateway(&service{}, mtu, DNSConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

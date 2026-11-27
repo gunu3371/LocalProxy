@@ -1,6 +1,6 @@
 import Foundation
 
-struct WireGuardPeerSnapshot {
+struct WireGuardPeerSnapshot: Equatable, Sendable {
     var endpoint: String?
     var lastHandshake: Date?
     var receivedBytes: Int64 = 0
@@ -76,7 +76,7 @@ struct ExportInterface: Identifiable {
     }
 }
 
-struct ClientFlow: Decodable, Identifiable {
+struct ClientFlow: Decodable, Identifiable, Equatable, Sendable {
     let id: UInt64
     let clientIP: String
     let destination: String
@@ -91,7 +91,7 @@ extension ClientFlow {
     }
 }
 
-struct TrafficHistoryRecord: Codable, Identifiable {
+struct TrafficHistoryRecord: Codable, Identifiable, Equatable, Sendable {
     let clientKey: String
     let host: String
     var uploaded: Int64

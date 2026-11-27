@@ -7,5 +7,6 @@ char *LPStatus(void);
 char *LPLiveStatus(void);
 char *LPKeys(void);
 char *LPTraffic(const char *path);
+char *LPTestDNS(const char *config);
 void LPFree(char *value);
 #endif

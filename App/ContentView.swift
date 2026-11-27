@@ -13,7 +13,7 @@ struct ContentView: View {
         let args = ProcessInfo.processInfo.arguments
         let showsLegacySOCKS5 = args.contains("--show-socks")
         self.showsLegacySOCKS5 = showsLegacySOCKS5
-        _selection = State(initialValue: showsLegacySOCKS5 ? 2 : args.contains("--show-wireguard") ? 1 : 0)
+        _selection = State(initialValue: showsLegacySOCKS5 ? 3 : args.contains("--show-wireguard") ? 1 : 0)
         #endif
     }
     var body: some View {
@@ -22,10 +22,12 @@ struct ContentView: View {
                 .tabItem { Label("서버", systemImage: "server.rack") }.tag(0)
             NavigationStack { WireGuardClientsView() }
                 .tabItem { Label("WireGuard", systemImage: "shield.lefthalf.filled") }.tag(1)
+            NavigationStack { DNSStatusView() }
+                .tabItem { Label("DNS", systemImage: "globe") }.tag(2)
             #if DEBUG
             if showsLegacySOCKS5 {
                 NavigationStack { SOCKS5View() }
-                    .tabItem { Label("SOCKS5 (레거시)", systemImage: "network") }.tag(2)
+                    .tabItem { Label("SOCKS5 (레거시)", systemImage: "network") }.tag(3)
             }
             #endif
         }
@@ -70,13 +72,7 @@ struct ServerOverviewView: View {
                 Text(model.mode == 2 ? "VPN 권한과 Network Extension 서명이 필요합니다. 이 모드는 서버 실행 가능성을 검증하며 iPhone 전체 트래픽을 터널로 보내지 않습니다." : model.mode == 1 ? "위치 업데이트를 실행 유지에 사용합니다. 좌표는 저장하거나 전송하지 않습니다. 정지·잠금 상태에서 지속 실행은 실기기 검증이 필요합니다." : "앱을 화면에 연 상태에서 기본 통신을 먼저 확인하세요.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Section {
-                LabeledContent("CPU", value: model.processUsage?.cpuPercent.map { String(format: "%.1f%%", $0) } ?? "측정 중…")
-                LabeledContent("메모리 · RSS", value: model.processUsage?.memoryBytes.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .memory) } ?? "측정 불가")
-                LabeledContent("측정 대상", value: model.usageSource)
-            } header: { Text("리소스 사용량") } footer: {
-                Text("약 2초 간격으로 갱신합니다. CPU는 코어 1개를 100%로 계산해 여러 코어 사용 시 100%를 넘을 수 있습니다. 메모리는 해당 프로세스의 상주 메모리이며 iPhone 전체 사용량이 아닙니다.")
-            }
+            ResourceUsageSection(store: model.resourceMetrics)
             Section("네트워크 주소") {
                 if model.addresses.isEmpty { Text("연결 주소 없음 · 핫스팟 또는 USB 연결을 확인하세요.").foregroundStyle(.secondary) }
                 ForEach(model.exportInterfaces) { Text($0.id).font(.body.monospaced()).textSelection(.enabled) }
@@ -98,10 +94,7 @@ struct ServerOverviewView: View {
             } header: { Text("웹 진단") } footer: {
                 Text("서버 실행 중 TCP 8080에서 피어·핸드셰이크·활성 연결·상세 로그를 확인합니다. 같은 네트워크의 Mac에서 접속 링크를 여세요. HTTP 연결이며 링크를 가진 기기가 접속할 수 있으므로 신뢰하는 네트워크에서 사용하세요. 끄면 웹서버가 종료됩니다.")
             }
-            Section("진단") {
-                Text(model.logs).font(.caption.monospaced()).textSelection(.enabled)
-                ShareLink("진단 로그 공유", item: model.logs)
-            }
+            DiagnosticLogsSection(store: model.logsMetrics)
         }
         .navigationTitle("LocalProxy")
         .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refresh) }
@@ -195,9 +188,7 @@ struct WireGuardClientsView: View {
                             Text("\(client.ipv4) · \(client.enabled ? "사용" : "사용 안 함")").font(.subheadline).foregroundStyle(.secondary)
                             Text("총 " + trafficBytes(total.uploaded + total.downloaded) + " · ↑ " + trafficBytes(total.uploaded) + " · ↓ " + trafficBytes(total.downloaded))
                                 .font(.caption).foregroundStyle(.secondary)
-                            let peer = model.peerStatuses[client.id] ?? WireGuardPeerSnapshot()
-                            Text("↑ " + trafficSpeed(peer.receivedSpeed) + " · ↓ " + trafficSpeed(peer.sentSpeed))
-                                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                            PeerSpeedText(store: model.wireGuardMetrics, clientID: client.id)
                         }.padding(.vertical, 4)
                     }
                 }
@@ -233,24 +224,9 @@ struct WireGuardClientDetailView: View {
     @State private var deleting = false
     @State private var showingQR = false
     private var client: WireGuardClient? { model.clients.first { $0.id == clientID } }
-    private var peer: WireGuardPeerSnapshot { model.peerStatuses[clientID] ?? WireGuardPeerSnapshot() }
-    private var status: String {
-        guard client?.enabled == true else { return "사용 안 함" }
-        guard model.wireGuardRunning else { return "서버 중지됨" }
-        guard let last = peer.lastHandshake else { return "핸드셰이크 대기" }
-        return Date().timeIntervalSince(last) < 180 ? "최근 핸드셰이크 있음" : "최근 핸드셰이크 없음"
-    }
     var body: some View {
         Form {
-            Section {
-                Label(client?.name ?? "클라이언트", systemImage: "laptopcomputer").font(.headline)
-                LabeledContent("상태", value: status)
-                if let last = peer.lastHandshake {
-                    LabeledContent("마지막 핸드셰이크") { Text(last, style: .relative) }
-                    Text(last.formatted(date: .abbreviated, time: .standard)).font(.footnote).foregroundStyle(.secondary)
-                } else { LabeledContent("마지막 핸드셰이크", value: "기록 없음") }
-                LabeledContent("접속 Endpoint", value: peer.endpoint ?? "아직 확인되지 않음")
-            } footer: { Text("WireGuard는 연결 상태를 상시 유지하지 않습니다. 최근 3분 내 핸드셰이크 여부를 표시하며 서버 재시작 시 통계가 초기화됩니다.") }
+            PeerStatusDetailSection(store: model.wireGuardMetrics, client: client, clientID: clientID, wireGuardRunning: model.wireGuardRunning)
             Section("트래픽") {
                 if let client {
                     let total = model.trafficTotals(for: client)
@@ -392,11 +368,7 @@ struct ClientTrafficHistoryView: View {
                     LabeledContent("업로드", value: trafficBytes(totals.uploaded))
                     LabeledContent("다운로드", value: trafficBytes(totals.downloaded))
                 }
-                Section("실시간 · 약 2초 평균") {
-                    let peer = model.peerStatuses[client.id] ?? WireGuardPeerSnapshot()
-                    LabeledContent("업로드", value: trafficSpeed(peer.receivedSpeed))
-                    LabeledContent("다운로드", value: trafficSpeed(peer.sentSpeed))
-                }
+                ClientRealtimeSpeedSection(store: model.wireGuardMetrics, clientID: client.id)
                 Section {
                     if records.isEmpty { Text(search.isEmpty ? "아직 기록된 트래픽이 없습니다." : "검색 결과가 없습니다.").foregroundStyle(.secondary) }
                     ForEach(records) { record in
@@ -422,19 +394,283 @@ struct ClientTrafficHistoryView: View {
                         }
                     }
                 } header: { Text("접속 호스트별 · 사용량순") } footer: {
-                    Text("실제 중계한 TCP·UDP 데이터만 집계합니다. 누적 값은 약 10초마다 갱신하며 새로고침으로 바로 조회할 수 있습니다. 터널 암호화 헤더·재전송량은 제외하므로 WireGuard 세션 바이트와 다를 수 있습니다. HTTPS 호스트명을 확정할 수 없어 목적지 IP로 표시합니다. 기록은 약 5초마다 저장되며 강제 종료 시 마지막 저장 이후 값은 유실될 수 있습니다.")
+                    Text("실제 중계한 TCP·UDP 데이터만 집계합니다. 누적 값은 실시간(약 2초 간격)으로 갱신합니다. 터널 암호화 헤더·재전송량은 제외하므로 WireGuard 세션 바이트와 다를 수 있습니다. DNS 전달을 켜면 조회된 도메인으로 표시되며, 그 외 연결은 목적지 IP로 표시됩니다. 기록은 약 5초마다 저장되며 강제 종료 시 마지막 저장 이후 값은 유실될 수 있습니다.")
                 }
-                Section("현재 접속 중") {
-                    let active = model.connections.filter { $0.clientIP == client.ipv4 || $0.clientIP == client.ipv6 }
-                    if active.isEmpty { Text("현재 중계 중인 연결이 없습니다.").foregroundStyle(.secondary) }
-                    ForEach(active) { flow in LabeledContent(flow.destination, value: flow.protocol) }
-                }
+                ClientActiveConnectionsSection(store: model.wireGuardMetrics, ipv4: client.ipv4, ipv6: client.ipv6)
             } else { Text("클라이언트를 찾을 수 없습니다.") }
         }
         .navigationTitle("트래픽 히스토리")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $search, prompt: "목적지 IP 검색")
+        .searchable(text: $search, prompt: "도메인 또는 IP 검색")
         .onAppear { model.refreshHistory() }
         .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refreshHistory) }
+    }
+}
+
+struct DNSStatusView: View {
+    @EnvironmentObject var model: ServerModel
+
+    var body: some View {
+        Form {
+            DNSLiveStatusSection(store: model.dnsMetrics, mode: model.dnsForwardingMode)
+            DNSRecentQueriesSection(store: model.dnsMetrics)
+
+            Section {
+                Picker("전달 방식", selection: $model.dnsForwardingMode) {
+                    ForEach(DNSForwardingMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }.disabled(model.wireGuardRunning || model.busy)
+                if model.dnsForwardingMode != .off {
+                    TextField(model.dnsForwardingMode == .doh ? "DoH URL" : "DNS 서버 주소", text: $model.dnsEndpoint, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(model.wireGuardRunning || model.busy)
+                }
+            } header: { Text("DNS 전달 설정") } footer: {
+                Text("WireGuard를 중지한 뒤 변경하세요. 설정을 켜면 터널로 들어온 평문 DNS(UDP/TCP 53)를 지정한 서버로 전달·캐시하며, 트래픽 뷰에 조회된 도메인을 표시합니다.")
+            }
+
+            if model.dnsForwardingMode != .off {
+                Section("DNS 연결 테스트") {
+                    TextField("테스트 도메인 (기본: google.com)", text: $model.dnsTestDomain)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(model.dnsTesting)
+                    Button {
+                        model.testDNS()
+                    } label: {
+                        HStack {
+                            Label("DNS 연결 테스트", systemImage: "network")
+                            Spacer()
+                            if model.dnsTesting {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(model.dnsTesting)
+                    if let result = model.dnsTestResult {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(result.ok ? .green : .red)
+                                if result.ok {
+                                    Text("응답 성공 · \(result.latencyMs)ms" + (result.rcode.map { " · \($0)" } ?? ""))
+                                        .font(.subheadline.weight(.medium))
+                                } else {
+                                    Text("연결 실패" + (result.latencyMs > 0 ? " · \(result.latencyMs)ms" : ""))
+                                        .font(.subheadline.weight(.medium))
+                                }
+                            }
+                            if result.ok {
+                                let addrs = result.addresses ?? []
+                                Text(addrs.isEmpty ? "\(result.domain) · 응답 레코드 없음" : "\(result.domain) → \(addrs.prefix(4).joined(separator: ", "))")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            } else if let error = result.error, !error.isEmpty {
+                                Text(error)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .navigationTitle("DNS")
+        .onAppear { model.refresh() }
+        .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refresh) }
+    }
+}
+
+private struct ResourceUsageSection: View {
+    @ObservedObject var store: ResourceMetricsStore
+    var body: some View {
+        Section {
+            LabeledContent("CPU", value: store.cpuText)
+            LabeledContent("메모리 · RSS", value: store.memoryText)
+            LabeledContent("측정 대상", value: store.usageSource)
+        } header: { Text("리소스 사용량") } footer: {
+            Text("실시간(0.5초 간격)으로 갱신합니다. CPU는 코어 1개를 100%로 계산해 여러 코어 사용 시 100%를 넘을 수 있습니다. 메모리는 해당 프로세스의 상주 메모리이며 iPhone 전체 사용량이 아닙니다.")
+        }
+    }
+}
+
+private struct DiagnosticLogsSection: View {
+    @ObservedObject var store: LogsMetricsStore
+    var body: some View {
+        Section("진단") {
+            Text(store.logs).font(.caption.monospaced()).textSelection(.enabled)
+            ShareLink("진단 로그 공유", item: store.logs)
+        }
+    }
+}
+
+private struct PeerSpeedText: View {
+    @ObservedObject var store: WireGuardMetricsStore
+    let clientID: UUID
+    var body: some View {
+        let peer = store.peerStatuses[clientID] ?? WireGuardPeerSnapshot()
+        Text("↑ " + trafficSpeed(peer.receivedSpeed) + " · ↓ " + trafficSpeed(peer.sentSpeed))
+            .font(.caption.monospaced()).foregroundStyle(.secondary)
+    }
+}
+
+private struct PeerStatusDetailSection: View {
+    @ObservedObject var store: WireGuardMetricsStore
+    let client: WireGuardClient?
+    let clientID: UUID
+    let wireGuardRunning: Bool
+    private var peer: WireGuardPeerSnapshot { store.peerStatuses[clientID] ?? WireGuardPeerSnapshot() }
+    private var status: String {
+        guard client?.enabled == true else { return "사용 안 함" }
+        guard wireGuardRunning else { return "서버 중지됨" }
+        guard let last = peer.lastHandshake else { return "핸드셰이크 대기" }
+        return Date().timeIntervalSince(last) < 180 ? "최근 핸드셰이크 있음" : "최근 핸드셰이크 없음"
+    }
+    var body: some View {
+        Section {
+            Label(client?.name ?? "클라이언트", systemImage: "laptopcomputer").font(.headline)
+            LabeledContent("상태", value: status)
+            if let last = peer.lastHandshake {
+                LabeledContent("마지막 핸드셰이크") { Text(last, style: .relative) }
+                Text(last.formatted(date: .abbreviated, time: .standard)).font(.footnote).foregroundStyle(.secondary)
+            } else { LabeledContent("마지막 핸드셰이크", value: "기록 없음") }
+            LabeledContent("접속 Endpoint", value: peer.endpoint ?? "아직 확인되지 않음")
+        } footer: { Text("WireGuard는 연결 상태를 상시 유지하지 않습니다. 최근 3분 내 핸드셰이크 여부를 표시하며 서버 재시작 시 통계가 초기화됩니다.") }
+    }
+}
+
+private struct ClientRealtimeSpeedSection: View {
+    @ObservedObject var store: WireGuardMetricsStore
+    let clientID: UUID
+    var body: some View {
+        let peer = store.peerStatuses[clientID] ?? WireGuardPeerSnapshot()
+        Section("실시간 · 0.5초 평균") {
+            LabeledContent("업로드", value: trafficSpeed(peer.receivedSpeed))
+            LabeledContent("다운로드", value: trafficSpeed(peer.sentSpeed))
+        }
+    }
+}
+
+private struct ClientActiveConnectionsSection: View {
+    @ObservedObject var store: WireGuardMetricsStore
+    let ipv4: String
+    let ipv6: String
+    var body: some View {
+        let active = store.connections.filter { $0.clientIP == ipv4 || $0.clientIP == ipv6 }
+        Section("현재 접속 중") {
+            if active.isEmpty { Text("현재 중계 중인 연결이 없습니다.").foregroundStyle(.secondary) }
+            ForEach(active) { flow in LabeledContent(flow.destination, value: flow.protocol) }
+        }
+    }
+}
+
+private struct DNSLiveStatusSection: View {
+    @ObservedObject var store: DNSMetricsStore
+    let mode: DNSForwardingMode
+    var body: some View {
+        Section("DNS 서버 상태") {
+            if let status = store.status {
+                let hitRate = status.queries > 0 ? Int((Double(status.cacheHits) / Double(status.queries) * 100).rounded()) : 0
+                HStack(spacing: 8) {
+                    Circle().fill(.green).frame(width: 10, height: 10)
+                    Text("동작 중 · \(status.mode.uppercased())")
+                        .font(.headline)
+                }
+                LabeledContent("업스트림") {
+                    Text(status.endpoint)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                }
+                LabeledContent("총 질의", value: "\(status.queries)회")
+                LabeledContent("캐시 히트", value: "\(status.cacheHits)회 (\(hitRate)%)")
+                LabeledContent("오류", value: "\(status.errors)회")
+                LabeledContent("캐시 항목", value: "\(status.cacheEntries)개")
+                LabeledContent("도메인 매핑", value: "\(status.hostMappings)개")
+            } else if mode == .off {
+                HStack(spacing: 8) {
+                    Circle().fill(.secondary).frame(width: 10, height: 10)
+                    Text("비활성 · 클라이언트 DNS 사용")
+                        .font(.headline)
+                }
+                Text("아래에서 DoH, DoT 또는 평문 DNS를 선택하고 WireGuard를 시작하면 터널 DNS를 가로채고 캐시합니다.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    Circle().fill(.orange).frame(width: 10, height: 10)
+                    Text("대기 중 · WireGuard 중지됨")
+                        .font(.headline)
+                }
+                Text("WireGuard를 시작하면 \(mode.title) 전달이 활성화됩니다.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct DNSRecentQueriesSection: View {
+    @ObservedObject var store: DNSMetricsStore
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    var body: some View {
+        Section {
+            let queries = store.status?.recentQueries ?? []
+            if queries.isEmpty {
+                Text(store.status == nil ? "DNS 전달이 활성화되면 최근 질의가 여기에 표시됩니다." : "아직 수신된 DNS 질의가 없습니다.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(queries) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(item.domain)
+                                .font(.body.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text(Self.timeFormatter.string(from: Date(timeIntervalSince1970: Double(item.timestamp))))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Text(item.type)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text(item.rcode)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(item.rcode == "NOERROR" ? Color.secondary : Color.red)
+                            Spacer()
+                            if item.cached {
+                                Text("캐시 · \(item.latencyMs)ms")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.blue)
+                            } else {
+                                Text("업스트림 · \(item.latencyMs)ms")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: { Text("실시간 쿼리 · 최근 5개") } footer: {
+            Text("실시간(0.5초 간격)으로 자동 갱신됩니다.")
+        }
     }
 }

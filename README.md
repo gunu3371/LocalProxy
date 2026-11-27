@@ -38,6 +38,18 @@ WireGuard 게이트웨이 안쪽의 TCP는 CUBIC 혼잡 제어와 1024패킷 채
 
 USB의 `go-ios forward`는 TCP SOCKS5 접속의 대안입니다. WireGuard UDP에는 USB 테더링의 IP 연결을 사용해야 합니다. UDP 포트가 실기기에서 도달 가능해야 하며 TCP 포워딩으로 대체할 수 없습니다.
 
+### WireGuard DNS 전달
+
+WireGuard를 중지한 뒤 클라이언트 목록의 **DNS 전달**에서 방식을 선택하고 서버를 다시 켭니다. 기존 클라이언트 설정을 다시 내보낼 필요는 없습니다. 기본값인 **클라이언트 DNS 사용**은 클라이언트가 지정한 서버로 그대로 연결합니다.
+
+| 방식 | 서버 주소 예시 |
+| --- | --- |
+| DoH | `https://cloudflare-dns.com/dns-query` |
+| DoT | `one.one.one.one` (기본 포트 853) |
+| 지정 DNS (평문) | `1.1.1.1` 또는 `192.168.1.53:5353` (기본 포트 53) |
+
+이 기능은 WireGuard 터널로 들어오는 IPv4·IPv6 UDP/TCP 목적지 포트 53에 적용됩니다. iPhone 자체의 DNS, SOCKS5, 앱이 직접 보내는 DoH·DoT는 기존 경로를 사용합니다. 업스트림 연결에는 앱의 인터넷 출구 설정이 적용됩니다. 업스트림에 호스트명을 지정하면 최초 연결 시 시스템 DNS가 그 이름을 조회할 수 있습니다. DoH·DoT는 TLS 인증서를 검증하며 실패 시 평문 DNS로 전환하지 않습니다.
+
 ## 백그라운드 검증
 
 - 위치 모드: ‘항상’ 권한, background location, 일시정지 비활성화, `kCLLocationAccuracyThreeKilometers`(Wi-Fi 채널 스캔 최소화). 좌표는 저장/전송하지 않습니다. 정지 상태와 잠금 중 지속 실행은 보장하지 않습니다. 위치 권한 거부 시 설정에서 변경한 뒤 다시 시작하세요.

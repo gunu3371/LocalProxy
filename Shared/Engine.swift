@@ -11,11 +11,51 @@ struct ServerConfiguration: Codable {
     var Peers: [ServerPeer]? = nil
     var WireGuardPort = 51820
     var WireGuardMTU: Int? = nil
+    var DNSForwarding: DNSForwardingConfiguration? = nil
     var SOCKSPort = 9876
     var EnableWireGuard: Bool? = nil
     var EnableSOCKS: Bool? = nil
     var DebugMode: Bool? = nil
     var DebugPort: Int? = nil
+}
+struct DNSForwardingConfiguration: Codable {
+    var Mode: DNSForwardingMode
+    var Endpoint: String
+}
+struct DNSTestRequest: Codable, Sendable {
+    var Mode: DNSForwardingMode
+    var Endpoint: String
+    var Domain: String
+    var CellularOnly: Bool
+}
+struct DNSTestResult: Decodable, Sendable {
+    var ok: Bool
+    var domain: String
+    var rcode: String?
+    var addresses: [String]?
+    var latencyMs: Int64
+    var error: String?
+}
+enum DNSForwardingMode: String, CaseIterable, Codable {
+    case off, doh, dot, plain
+
+    var title: String {
+        switch self {
+        case .off: return "클라이언트 DNS 사용"
+        case .doh: return "DoH (HTTPS)"
+        case .dot: return "DoT (TLS)"
+        case .plain: return "지정 DNS (평문)"
+        }
+    }
+
+    var example: String {
+        switch self {
+        case .off: return ""
+        case .doh: return "https://cloudflare-dns.com/dns-query"
+        case .dot: return "one.one.one.one"
+        case .plain: return "1.1.1.1"
+        }
+    }
 }
 struct KeyPair: Codable {
     var `private`: String
@@ -74,6 +114,11 @@ enum Engine {
     }
     static func status(includeHistory: Bool = false) -> String {
         string(includeHistory ? LPStatus() : LPLiveStatus())
+    }
+    static func testDNS(_ request: DNSTestRequest) throws -> DNSTestResult {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        let raw = json.withCString { string(LPTestDNS($0)) }
+        return try JSONDecoder().decode(DNSTestResult.self, from: Data(raw.utf8))
     }
     static func addresses() -> [String] {
         var head: UnsafeMutablePointer<ifaddrs>?
