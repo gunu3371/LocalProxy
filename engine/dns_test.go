@@ -695,12 +695,130 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 		t.Fatalf("expected %d recent queries with recent5.example first, got %+v", dnsRecentQueryMax, st.RecentQueries)
 	}
 
-	// Advance past TTL (60s total) -> must refetch from upstream.
+	// Advance past TTL (60s total) -> serve stale with a short TTL and
+	// refresh from upstream in the background.
 	beforeExpiry := upstreamHits.Load()
 	now = now.Add(40 * time.Second)
+	r3 := f.answer(context.Background(), q2, false, 1232)
+	if err := parsed.Unpack(r3); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Answers) != 1 || parsed.Answers[0].Header.TTL != dnsCacheStaleTTL {
+		t.Fatalf("expected stale answer with TTL %d, got %v", dnsCacheStaleTTL, parsed.Answers)
+	}
+	waitFor(t, func() bool { return upstreamHits.Load() == beforeExpiry+1 })
+	waitFor(t, func() bool {
+		_, h, stale, ok := f.cache.get(dnsmessage.Header{ID: 1, RecursionDesired: true}, parsed.Questions)
+		return ok && !stale && h.RCode == dnsmessage.RCodeSuccess
+	})
+
+	// Beyond the stale window the entry is gone and the query goes upstream.
+	before := upstreamHits.Load()
+	now = now.Add(dnsCacheStaleWindow + 2*time.Minute)
 	_ = f.answer(context.Background(), q2, false, 1232)
-	if upstreamHits.Load() != beforeExpiry+1 {
-		t.Fatalf("expected cache expiry refetch, got %d hits (before %d)", upstreamHits.Load(), beforeExpiry)
+	if upstreamHits.Load() != before+1 {
+		t.Fatalf("expected synchronous refetch after stale window, got %d hits (before %d)", upstreamHits.Load(), before)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met before deadline")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDNSCoalescesConcurrentQueries(t *testing.T) {
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	var upstreamHits atomic.Int32
+	release := make(chan struct{})
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := udp.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			upstreamHits.Add(1)
+			var msg dnsmessage.Message
+			if err := msg.Unpack(buf[:n]); err != nil {
+				continue
+			}
+			<-release
+			msg.Response = true
+			msg.RecursionAvailable = true
+			msg.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 9}},
+			}}
+			if wire, err := msg.Pack(); err == nil {
+				udp.WriteTo(wire, from)
+			}
+		}
+	}()
+	f, err := newDNSForwarder(DNSConfig{Mode: "plain", Endpoint: udp.LocalAddr().String()}, (&net.Dialer{}).DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+
+	const n = 8
+	results := make(chan []byte, n)
+	for i := range n {
+		go func() {
+			q := dnsNamedTestQuery(t, "burst.example.", 1232)
+			binary.BigEndian.PutUint16(q[:2], uint16(0x3000+i))
+			results <- f.answer(context.Background(), q, false, 1232)
+		}()
+	}
+	waitFor(t, func() bool { return upstreamHits.Load() >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	ids := map[uint16]bool{}
+	for range n {
+		r := <-results
+		var m dnsmessage.Message
+		if err := m.Unpack(r); err != nil || len(m.Answers) != 1 {
+			t.Fatalf("bad coalesced reply: %v %+v", err, m)
+		}
+		ids[m.ID] = true
+	}
+	if len(ids) != n {
+		t.Fatalf("expected %d distinct reply IDs, got %d", n, len(ids))
+	}
+	if got := upstreamHits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream exchange for concurrent identical queries, got %d", got)
+	}
+}
+
+func TestDNSNegativeAnswerNotServedStale(t *testing.T) {
+	c := newDNSCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	q := []dnsmessage.Question{{Name: dnsmessage.MustNewName("gone.example."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}
+	h := dnsmessage.Header{ID: 1, RecursionDesired: true}
+	msg := dnsmessage.Message{Header: dnsmessage.Header{ID: 1, Response: true, RCode: dnsmessage.RCodeNameError}, Questions: q,
+		Authorities: []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q[0].Name, Class: dnsmessage.ClassINET, TTL: 30},
+			Body: &dnsmessage.SOAResource{NS: q[0].Name, MBox: q[0].Name, MinTTL: 30}}}}
+	wire, err := msg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.put(h, q, msg.Header, wire)
+	if _, _, stale, ok := c.get(h, q); !ok || stale {
+		t.Fatalf("expected fresh negative hit")
+	}
+	now = now.Add(31 * time.Second)
+	if _, _, _, ok := c.get(h, q); ok {
+		t.Fatalf("expired NXDOMAIN must not be served stale")
 	}
 }
 

@@ -32,7 +32,7 @@ LP_BUNDLE_ID = com.yourname.LocalProxy
 4. 앱의 주소를 확인하고 WireGuard 설정을 `.conf` 파일로 내보내 Mac WireGuard에 가져옵니다. 클라이언트마다 별도 설정을 생성하며 최대 253개를 등록할 수 있습니다. 내보낸 설정에는 IPv4·IPv6 DNS(`1.1.1.1, 2606:4700:4700::1111`)가 함께 포함됩니다.
 5. WireGuard 기본 포트는 UDP 51820입니다. Wi-Fi와 USB 각각 iPhone의 접근 가능한 주소를 설정합니다. 주소는 고정값으로 가정하지 않습니다.
 
-WireGuard 게이트웨이 안쪽의 TCP는 CUBIC 혼잡 제어와 1024패킷 채널 큐, 재전송 대기 상한 30초를 사용합니다. iOS/macOS의 WireGuard UDP 소켓은 저지연 Wi-Fi QoS(`SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`)와 단계적 버퍼 크기(`4 MB → 512 KB`)를 적용합니다. TCP 연결 종료 시간과 UDP 읽기 제한은 각각 별도로 적용됩니다.
+WireGuard 게이트웨이 안쪽의 TCP는 CUBIC 혼잡 제어와 1024패킷 채널 큐, 재전송 대기 상한 30초를 사용합니다. iOS/macOS의 WireGuard UDP 소켓은 저지연 Wi-Fi QoS(`SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`)와 단계적 버퍼 크기(`4 MB → 512 KB`)를 적용합니다. TCP 연결 종료 시간과 UDP 읽기 제한은 각각 별도로 적용됩니다. 게이트웨이 TCP는 SACK·수신 버퍼 자동 조정을 명시적으로 켜고, 60초 무응답 후 30초 간격 4회 keepalive로 사라진 클라이언트의 중계를 회수하며, TIME_WAIT는 15초입니다. 터널 UDP 흐름은 동시 1024개로 제한하고, 목적지 포트 53 UDP 흐름은 60초 대신 5초 유휴 후 닫습니다. 내보내는 설정의 PersistentKeepalive는 WireGuard 탭 ‘터널 설정’에서 25초(기본값) 또는 끄기를 선택할 수 있습니다.
 
 자동 모드에서 외부 연결과 주소 조회는 iOS 기본 라우팅을 따릅니다. 셀룰러 전용 모드에서는 `nw_path_monitor(cellular)`로 활성 셀룰러 인터페이스를 추적하며, 셀룰러를 사용할 수 없으면 연결이 실패합니다. IP 리터럴 목적지(WireGuard TCP·UDP)는 활성 셀룰러 인터페이스에 `IPV6_BOUND_IF`/`IP_BOUND_IF`로 직접 바인딩한 네이티브 BSD 소켓으로 연결하며, IPv6 전용 셀룰러(`v4=0, v6=1`)에서는 IPv4 리터럴을 RFC 6052 NAT64(`64:ff9b::/96`)로 합성해 전달합니다. 도메인 목적지(SOCKS5 등)는 `Network.framework`(`nw_connection_t`, `TCP_NODELAY`·파이프라이닝 I/O)를 사용합니다. 사설·루프백·브로드캐스트·멀티캐스트·터널 내부 IP 리터럴은 셀룰러 전용 모드에서 즉시 `ENETUNREACH`로 거절합니다. WireGuard는 IPv4/IPv6 TCP·UDP를 사용자 공간에서 중계합니다. WireGuard의 IPv4 ICMP Echo(ping)는 비특권 ICMP 소켓으로 중계합니다. 자동 모드는 iOS 기본 경로를 사용하고, 셀룰러 전용 모드는 ICMP 소켓을 활성 셀룰러 인터페이스에 고정합니다. 셀룰러 경로를 사용할 수 없거나 소켓을 고정할 수 없으면 해당 ping은 실패합니다. IPv6 ping, traceroute, ICMP 오류 중계, IP 단편 재조립, IP 포워딩, SOCKS5 BIND는 지원하지 않습니다. ICMP 세션은 최대 128개이며 30초 유휴 시 종료됩니다. UDP ASSOCIATE는 지원하며 FRAG가 0이 아닌 분할 패킷은 버립니다. SOCKS5는 인증이 없으므로 신뢰하는 클라이언트만 연결하세요.
 
@@ -48,7 +48,11 @@ WireGuard를 중지한 뒤 클라이언트 목록의 **DNS 전달**에서 방식
 | DoT | `one.one.one.one` (기본 포트 853) |
 | 지정 DNS (평문) | `1.1.1.1` 또는 `192.168.1.53:5353` (기본 포트 53) |
 
-이 기능은 WireGuard 터널로 들어오는 IPv4·IPv6 UDP/TCP 목적지 포트 53에 적용됩니다. iPhone 자체의 DNS, SOCKS5, 앱이 직접 보내는 DoH·DoT는 기존 경로를 사용합니다. 업스트림 연결에는 앱의 인터넷 출구 설정이 적용됩니다. 업스트림에 호스트명을 지정하면 최초 연결 시 시스템 DNS가 그 이름을 조회할 수 있습니다. DoH·DoT는 TLS 인증서를 검증하며 실패 시 평문 DNS로 전환하지 않습니다.
+이 기능은 WireGuard 터널로 들어오는 IPv4·IPv6 UDP/TCP 목적지 포트 53에 적용됩니다. iPhone 자체의 DNS, SOCKS5, 앱이 직접 보내는 DoH·DoT는 기존 경로를 사용합니다. 업스트림 연결에는 앱의 인터넷 출구 설정이 적용됩니다. 업스트림에 호스트명을 지정하면 최초 연결 시 시스템 DNS가 그 이름을 조회할 수 있습니다. DoH·DoT는 TLS 인증서를 검증하며 실패 시 평문 DNS로 전환하지 않습니다. 동시에 들어온 같은 질의(이름·타입·클래스·CD 비트·전송 방식)는 업스트림 요청 1회로 합칩니다. 만료된 정상 응답은 최대 10분간 TTL 30초로 즉시 응답하고 백그라운드에서 갱신합니다(RFC 8767 serve-stale). NXDOMAIN 등 부정 응답은 만료 후 재사용하지 않습니다.
+
+### Live Activity (잠금 화면·Dynamic Island)
+
+서버 탭의 ‘잠금 화면 Live Activity’(기본 켜짐)를 켜면 서버 실행 중 잠금 화면과 Dynamic Island에 WireGuard 연결 수(최근 3분 핸드셰이크 기준), 업로드·다운로드 속도와 누적량, 활성 연결 수, 인터넷 출구(자동/셀룰러 사용 가능 여부), 실행 시간을 표시합니다. 위젯 확장(`LocalProxyWidget`, iOS 16.2 이상)이 화면을 그리고 앱이 상태를 갱신합니다. 속도만 바뀔 때는 5초 이상 간격으로, 서버·피어·출구 상태가 바뀌면 즉시 갱신합니다. 앱이 정지되거나 Network Extension 모드에서 앱이 닫혀 1분 넘게 갱신되지 않으면 iOS가 오래된 정보로 표시합니다. iOS 정책상 최대 8시간 후 종료되며, 서버를 중지하면 바로 사라집니다. 처음 표시될 때 iOS가 실시간 현황 허용 여부를 묻습니다.
 
 ## 백그라운드 검증
 

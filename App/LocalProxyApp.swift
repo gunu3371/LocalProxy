@@ -57,7 +57,21 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     }() {
         didSet { UserDefaults.standard.set(wireGuardMTU, forKey: "wireGuardMTU"); updateClientConfig() }
     }
-    @Published var running = false { didSet { updateIdleTimer() } }
+    /// Exported PersistentKeepalive in seconds; 0 omits it. On the same LAN there
+    /// is no NAT to keep open, so turning it off lets the iPhone radio sleep.
+    @Published var persistentKeepalive: Int = {
+        let saved = UserDefaults.standard.object(forKey: "persistentKeepalive") as? Int
+        return [0, 25].contains(saved ?? -1) ? saved! : 25
+    }() {
+        didSet { UserDefaults.standard.set(persistentKeepalive, forKey: "persistentKeepalive"); updateClientConfig() }
+    }
+    @Published var running = false { didSet { updateIdleTimer(); if running != oldValue { syncLiveActivity() } } }
+    private let liveActivity = LiveActivityController()
+    /// Lock screen / Dynamic Island status while a server runs.
+    @Published var liveActivityEnabled = UserDefaults.standard.object(forKey: "liveActivityEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(liveActivityEnabled, forKey: "liveActivityEnabled"); syncLiveActivity() }
+    }
+    var liveActivityAvailable: Bool { liveActivity.isSupported }
     @Published var dnsForwardingMode = DNSForwardingMode(rawValue: UserDefaults.standard.string(forKey: "dnsForwardingMode") ?? "") ?? .off {
         didSet {
             UserDefaults.standard.set(dnsForwardingMode.rawValue, forKey: "dnsForwardingMode")
@@ -150,6 +164,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         didSet { UserDefaults.standard.set(cellularOnly, forKey: "cellularOnly") }
     }
     @Published private(set) var cellularPathStatus = "확인 중…"
+    private var cellularAvailable: Bool?
     private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     @Published var endpoint = ""
     @Published var selectedExportInterface = UserDefaults.standard.string(forKey: "exportInterface") ?? "auto" {
@@ -178,7 +193,11 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             case .requiresConnection: status = "연결 시도 필요"
             default: status = "사용 불가"
             }
-            Task { @MainActor in self?.cellularPathStatus = status }
+            let available = path.status == .satisfied
+            Task { @MainActor in
+                self?.cellularPathStatus = status
+                if self?.cellularAvailable != available { self?.cellularAvailable = available; self?.syncLiveActivity() }
+            }
         }
         cellularMonitor.start(queue: DispatchQueue(label: "LocalProxy.cellular-path"))
         do {
@@ -198,6 +217,9 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             selectedClientID = clients.first?.id
         } catch { message = error.localizedDescription }
         if let data = try? Data(contentsOf: historyCacheURL), let cached = try? JSONDecoder().decode([TrafficHistoryRecord].self, from: data) { extensionHistory = cached }
+        // Clear a Live Activity left by a previous process (crash, force quit);
+        // a running server starts a fresh one on the first status sample.
+        liveActivity.reconcile(running: false)
         refresh()
         pollTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
@@ -414,6 +436,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
         if wireGuardMetrics.peerStatuses != next { wireGuardMetrics.peerStatuses = next }
         previousSample = now; statusSession = session
+        defer { syncLiveActivity() }
 
         let nextConnections = value.connections ?? []
         if wireGuardMetrics.connections != nextConnections { wireGuardMetrics.connections = nextConnections }
@@ -455,8 +478,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         PublicKey = \(server.public)
         Endpoint = \(exportEndpoint):\(wireGuardPort)
         AllowedIPs = 0.0.0.0/0, ::/0
-        PersistentKeepalive = 25
-        """
+        """ + (persistentKeepalive > 0 ? "\nPersistentKeepalive = \(persistentKeepalive)" : "")
     }
     private func persistClients(_ values: [WireGuardClient]) throws {
         guard let server else { throw failure("서버 키가 없습니다.") }
@@ -569,6 +591,25 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             } catch { message = error.localizedDescription }
         }
     }
+    private func syncLiveActivity() {
+        let peers = wireGuardMetrics.peerStatuses.values
+        let recent = Date().addingTimeInterval(-180)
+        let state = LocalProxyLiveState(
+            wireGuard: wireGuardRunning,
+            socks: socksRunning,
+            activePeers: wireGuardRunning ? peers.filter { ($0.lastHandshake ?? .distantPast) > recent }.count : 0,
+            totalPeers: clients.filter(\.enabled).count,
+            // Server rx is client upload; server tx is client download.
+            uploadRate: wireGuardRunning ? peers.reduce(0) { $0 + $1.receivedSpeed } : 0,
+            downloadRate: wireGuardRunning ? peers.reduce(0) { $0 + $1.sentSpeed } : 0,
+            uploaded: wireGuardRunning ? peers.reduce(0) { $0 + $1.receivedBytes } : 0,
+            downloaded: wireGuardRunning ? peers.reduce(0) { $0 + $1.sentBytes } : 0,
+            connections: wireGuardMetrics.connections.count,
+            cellularOnly: cellularOnly,
+            cellularAvailable: cellularOnly ? cellularAvailable : nil
+        )
+        liveActivity.sync(enabled: liveActivityEnabled, running: running, mode: mode, state: state)
+    }
     private func failure(_ text: String) -> NSError { NSError(domain: "LocalProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         switch manager.authorizationStatus {
@@ -579,7 +620,23 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {}
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { message = error.localizedDescription }
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // Background location delivers transient failures (kCLErrorLocationUnknown)
+        // while updates keep running; Apple recommends ignoring them. Only a
+        // revoked permission actually stops location mode, so only that alerts.
+        if let clError = error as? CLError {
+            switch clError.code {
+            case .locationUnknown:
+                return
+            case .denied:
+                message = "위치 권한이 해제되어 백그라운드 유지가 중단될 수 있습니다. 설정에서 ‘항상’으로 허용해 주세요."
+                return
+            default:
+                break
+            }
+        }
+        NSLog("LocalProxy location error: %@", error.localizedDescription)
+    }
     private func loadManager() async {
         do {
             let all = try await NETunnelProviderManager.loadAllFromPreferences()

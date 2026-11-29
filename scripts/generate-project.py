@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a dependency-free Xcode project with application and packet tunnel targets."""
+"""Generate a dependency-free Xcode project with application, packet tunnel and Live Activity widget targets."""
 import hashlib, pathlib, plistlib, sys
 direct = "--direct" in sys.argv
 project_name = "LocalProxyDirect" if direct else "LocalProxy"
@@ -10,35 +10,48 @@ def add(key, isa, **props):
     i=uid(key); objects[i]={'isa':isa,**props}; return i
 def ref(path,kind): return add('file:'+path,'PBXFileReference',lastKnownFileType=kind,path=path,sourceTree='<group>')
 shared=[ref('Shared/ProcessUsage.swift','sourcecode.swift'),ref('Shared/WireGuardQR.swift','sourcecode.swift'),ref('Shared/WireGuardPeer.swift','sourcecode.swift'),ref('Shared/Engine.swift','sourcecode.swift'),ref('Shared/Engine.h','sourcecode.c.h')]
-app=[ref('App/LocalProxyApp.swift','sourcecode.swift'),ref('App/ContentView.swift','sourcecode.swift')]
+activity=ref('Shared/LiveActivityAttributes.swift','sourcecode.swift')
+app=[ref('App/LocalProxyApp.swift','sourcecode.swift'),ref('App/ContentView.swift','sourcecode.swift'),ref('App/LiveActivityController.swift','sourcecode.swift'),activity]
+widget=[ref('Widget/LocalProxyWidgetBundle.swift','sourcecode.swift'),activity]
 ext=[ref('Extension/PacketTunnelProvider.swift','sourcecode.swift')]
 framework=ref('engine/build/LocalProxyEngine.xcframework','wrapper.xcframework')
 products=[]; targets=[]
-for name,files,isext in ([('LocalProxy',app+shared,False)] if direct else [('LocalProxy',app+shared,False),('LocalProxyTunnel',ext+shared,True)]):
+# (target name, source files, kind) where kind is 'app', 'tunnel' or 'widget'.
+specs=[('LocalProxy',app+shared,'app')]+([] if direct else [('LocalProxyTunnel',ext+shared,'tunnel')])+[('LocalProxyWidget',widget,'widget')]
+for name,files,kind in specs:
+    isext=kind!='app'
     product=add(name+':product','PBXFileReference',explicitFileType='wrapper.app-extension' if isext else 'wrapper.application',path=name+('.appex' if isext else '.app'),sourceTree='BUILT_PRODUCTS_DIR');products.append(product)
     builds=[add(name+':build:'+f,'PBXBuildFile',fileRef=f) for f in files if objects[f]['path'].endswith('.swift')]
     source=add(name+':sources','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
-    fw=add(name+':framework','PBXBuildFile',fileRef=framework)
-    frameworks=add(name+':frameworks','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[fw],runOnlyForDeploymentPostprocessing=0)
+    fwfiles=[] if kind=='widget' else [add(name+':framework','PBXBuildFile',fileRef=framework)]
+    frameworks=add(name+':frameworks','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=fwfiles,runOnlyForDeploymentPostprocessing=0)
     configs=[]
     for config in ['Debug','Release']:
-        settings={'PRODUCT_BUNDLE_IDENTIFIER':'$(LP_BUNDLE_ID)'+('.tunnel' if isext else ''),'PRODUCT_NAME':'$(TARGET_NAME)','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','IPHONEOS_DEPLOYMENT_TARGET':'16.0','TARGETED_DEVICE_FAMILY':'1','SWIFT_VERSION':'5.0','SWIFT_OBJC_BRIDGING_HEADER':'Shared/Engine.h','INFOPLIST_FILE':'Config/'+('Tunnel' if isext else 'App')+'-Info.plist','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Config/'+('Tunnel' if isext else 'App')+'.entitlements','OTHER_LDFLAGS':['$(inherited)','-lresolv'],'SWIFT_OPTIMIZATION_LEVEL':'-Onone' if config=='Debug' else '-O','ENABLE_USER_SCRIPT_SANDBOXING':'YES','CLANG_ENABLE_MODULES':'YES','DEBUG_INFORMATION_FORMAT':'dwarf' if config=='Debug' else 'dwarf-with-dsym','GENERATE_INFOPLIST_FILE':'NO'}
-        if direct:
+        settings={'PRODUCT_BUNDLE_IDENTIFIER':'$(LP_BUNDLE_ID)'+{'app':'','tunnel':'.tunnel','widget':'.widget'}[kind],'PRODUCT_NAME':'$(TARGET_NAME)','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','IPHONEOS_DEPLOYMENT_TARGET':'16.0','TARGETED_DEVICE_FAMILY':'1','SWIFT_VERSION':'5.0','SWIFT_OBJC_BRIDGING_HEADER':'Shared/Engine.h','INFOPLIST_FILE':'Config/'+('Tunnel' if isext else 'App')+'-Info.plist','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Config/'+('Tunnel' if isext else 'App')+'.entitlements','OTHER_LDFLAGS':['$(inherited)','-lresolv'],'SWIFT_OPTIMIZATION_LEVEL':'-Onone' if config=='Debug' else '-O','ENABLE_USER_SCRIPT_SANDBOXING':'YES','CLANG_ENABLE_MODULES':'YES','DEBUG_INFORMATION_FORMAT':'dwarf' if config=='Debug' else 'dwarf-with-dsym','GENERATE_INFOPLIST_FILE':'NO'}
+        if direct and kind=='app':
             settings['CODE_SIGN_ENTITLEMENTS']='Config/Direct.entitlements'
             settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS']='$(inherited) LP_DIRECT'
         if isext: settings.update({'APPLICATION_EXTENSION_API_ONLY':'YES','SKIP_INSTALL':'YES'})
+        if kind=='widget':
+            # Pure SwiftUI/ActivityKit: no engine, bridging header or entitlements.
+            for k in ('SWIFT_OBJC_BRIDGING_HEADER','CODE_SIGN_ENTITLEMENTS','OTHER_LDFLAGS'): settings.pop(k)
+            settings.update({'INFOPLIST_FILE':'Config/Widget-Info.plist','IPHONEOS_DEPLOYMENT_TARGET':'16.2','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@executable_path/../../Frameworks']})
         configs.append(add(name+config,'XCBuildConfiguration',baseConfigurationReference=uid('file:Config/Base.xcconfig'),buildSettings=settings,name=config))
     cfg=add(name+':configs','XCConfigurationList',buildConfigurations=configs,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
     targets.append(add(name+':target','PBXNativeTarget',buildConfigurationList=cfg,buildPhases=[source,frameworks],buildRules=[],dependencies=[],name=name,productName=name,productReference=product,productType='com.apple.product-type.app-extension' if isext else 'com.apple.product-type.application'))
 base=ref('Config/Base.xcconfig','text.xcconfig')
-if not direct:
-    embedfile=add('embed:file','PBXBuildFile',fileRef=products[1],settings={'ATTRIBUTES':['RemoveHeadersOnCopy']})
-    embed=add('embed','PBXCopyFilesBuildPhase',buildActionMask=2147483647,dstPath='',dstSubfolderSpec=13,files=[embedfile],name='Embed App Extensions',runOnlyForDeploymentPostprocessing=0)
-    proxy=add('proxy','PBXContainerItemProxy',containerPortal=uid('project'),proxyType=1,remoteGlobalIDString=targets[1],remoteInfo='LocalProxyTunnel')
-    dep=add('dependency','PBXTargetDependency',target=targets[1],targetProxy=proxy)
-    objects[targets[0]]['dependencies']=[dep];objects[targets[0]]['buildPhases'].append(embed)
+embedfiles=[];deps=[]
+for i,(name,_,kind) in enumerate(specs):
+    if kind=='app': continue
+    # Keep the original object keys for the tunnel so existing IDs stay stable.
+    key='' if kind=='tunnel' else ':'+name
+    embedfiles.append(add('embed:file'+key,'PBXBuildFile',fileRef=products[i],settings={'ATTRIBUTES':['RemoveHeadersOnCopy']}))
+    proxy=add('proxy'+key,'PBXContainerItemProxy',containerPortal=uid('project'),proxyType=1,remoteGlobalIDString=targets[i],remoteInfo=name)
+    deps.append(add('dependency'+key,'PBXTargetDependency',target=targets[i],targetProxy=proxy))
+embed=add('embed','PBXCopyFilesBuildPhase',buildActionMask=2147483647,dstPath='',dstSubfolderSpec=13,files=embedfiles,name='Embed App Extensions',runOnlyForDeploymentPostprocessing=0)
+objects[targets[0]]['dependencies']=deps;objects[targets[0]]['buildPhases'].append(embed)
 productgroup=add('products','PBXGroup',children=products,name='Products',sourceTree='<group>')
-group=add('main','PBXGroup',children=app+ext+shared+[base,framework,productgroup],sourceTree='<group>')
+group=add('main','PBXGroup',children=list(dict.fromkeys(app+ext+widget+shared))+[base,framework,productgroup],sourceTree='<group>')
 pconfigs=[add('project:'+name,'XCBuildConfiguration',buildSettings={'CLANG_ENABLE_MODULES':'YES'},name=name) for name in ['Debug','Release']]
 pc=add('project:configs','XCConfigurationList',buildConfigurations=pconfigs,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
 project=add('project','PBXProject',attributes={'LastUpgradeCheck':'1600'},buildConfigurationList=pc,compatibilityVersion='Xcode 14.0',developmentRegion='ko',hasScannedForEncodings=0,knownRegions=['ko','en','Base'],mainGroup=group,productRefGroup=productgroup,projectDirPath='',projectRoot='',targets=targets)

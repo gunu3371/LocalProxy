@@ -28,6 +28,8 @@
 	<string>화면이 잠긴 상태에서 위치 업데이트와 서버 동작을 검증합니다. 좌표는 저장하거나 전송하지 않습니다.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>위치 기반 백그라운드 실행을 검증합니다. 좌표는 저장하거나 전송하지 않습니다.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

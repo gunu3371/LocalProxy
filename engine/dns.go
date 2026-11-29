@@ -91,6 +91,13 @@ type dnsForwarder struct {
 	dotIdle     []dotIdleConn
 	dotClosed   bool
 	lastErrLog  atomic.Int64
+	flightMu    sync.Mutex
+	flights     map[dnsFlightKey]*dnsFlight
+	// Background stale refreshes live until close.
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bg       sync.WaitGroup
 }
 
 func (f *dnsForwarder) stats() DNSStatus {
@@ -216,6 +223,7 @@ func newDNSForwarder(config DNSConfig, dial func(context.Context, string, string
 		return nil, errors.New("unknown DNS forwarding mode")
 	}
 	f.pending = make(chan struct{}, 128)
+	f.bgCtx, f.bgCancel = context.WithCancel(context.Background())
 	f.cache = newDNSCache()
 	f.hosts = newDNSHostTable()
 	return f, nil
@@ -225,6 +233,12 @@ func (f *dnsForwarder) close() {
 	if f == nil {
 		return
 	}
+	f.bgMu.Lock()
+	if f.bgCancel != nil {
+		f.bgCancel()
+	}
+	f.bgMu.Unlock()
+	f.bg.Wait()
 	if f.http != nil {
 		f.http.CloseIdleConnections()
 	}
@@ -372,15 +386,15 @@ func (f *dnsForwarder) answer(ctx context.Context, query []byte, isTCP bool, mtu
 	cached := false
 	var response []byte
 	var responseHeader dnsmessage.Header
-	if hit, hitHeader, ok := f.cache.get(header, questions); ok {
+	if hit, hitHeader, stale, ok := f.cache.get(header, questions); ok {
 		f.cacheHits.Add(1)
 		cached = true
 		response, responseHeader, err = hit, hitHeader, nil
-	} else {
-		response, responseHeader, err = f.exchange(ctx, query, isTCP, udpLimit, header, questions)
-		if err == nil {
-			f.cache.put(header, questions, responseHeader, response)
+		if stale {
+			f.refreshStale(query, isTCP, udpLimit, header, questions)
 		}
+	} else {
+		response, responseHeader, err = f.resolve(ctx, query, isTCP, udpLimit, header, questions)
 	}
 	elapsedMs := time.Since(t0).Milliseconds()
 	if err != nil {

@@ -65,6 +65,17 @@
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
+		<key>97FC5441CCF0FDCFBAFD27B4</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>Shared/LiveActivityAttributes.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
 		<key>696126B6EFE424C167C72785</key>
 		<dict>
 			<key>isa</key>
@@ -84,6 +95,28 @@
 			<string>sourcecode.swift</string>
 			<key>path</key>
 			<string>App/ContentView.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>E27FBB5526F485AAD18139BB</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>App/LiveActivityController.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>A4517F0D96D7D249EB781B6D</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>Widget/LocalProxyWidgetBundle.swift</string>
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
@@ -134,6 +167,20 @@
 			<key>fileRef</key>
 			<string>C125CD6FD6C744B3771F66D7</string>
 		</dict>
+		<key>202E35BACF24152B991503F9</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>E27FBB5526F485AAD18139BB</string>
+		</dict>
+		<key>385698B33425D05E79331B97</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>97FC5441CCF0FDCFBAFD27B4</string>
+		</dict>
 		<key>AEFD1F674854A67B78468F5F</key>
 		<dict>
 			<key>isa</key>
@@ -172,6 +219,8 @@
 			<array>
 				<string>B78433B67A8C358EC857A200</string>
 				<string>C7FBDFB3E06E5D0CE895BE6B</string>
+				<string>202E35BACF24152B991503F9</string>
+				<string>385698B33425D05E79331B97</string>
 				<string>AEFD1F674854A67B78468F5F</string>
 				<string>3C7E76BC914B3528BC567342</string>
 				<string>E527823E3DA68AE716477538</string>
@@ -329,6 +378,7 @@
 			<key>dependencies</key>
 			<array>
 				<string>DE58E2B17C19600779694943</string>
+				<string>C59CD1604D3E7617A5E4BD5B</string>
 			</array>
 			<key>name</key>
 			<string>LocalProxy</string>
@@ -566,6 +616,194 @@
 			<key>productType</key>
 			<string>com.apple.product-type.app-extension</string>
 		</dict>
+		<key>D70DBC5C0B936DD1CC893567</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>explicitFileType</key>
+			<string>wrapper.app-extension</string>
+			<key>path</key>
+			<string>LocalProxyWidget.appex</string>
+			<key>sourceTree</key>
+			<string>BUILT_PRODUCTS_DIR</string>
+		</dict>
+		<key>E02C9EE7C4B04FC053CC4E94</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>A4517F0D96D7D249EB781B6D</string>
+		</dict>
+		<key>266FECDC64BA0BA8BDC17871</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>97FC5441CCF0FDCFBAFD27B4</string>
+		</dict>
+		<key>8293DBA2BA75D9693487C694</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXSourcesBuildPhase</string>
+			<key>buildActionMask</key>
+			<integer>2147483647</integer>
+			<key>files</key>
+			<array>
+				<string>E02C9EE7C4B04FC053CC4E94</string>
+				<string>266FECDC64BA0BA8BDC17871</string>
+			</array>
+			<key>runOnlyForDeploymentPostprocessing</key>
+			<integer>0</integer>
+		</dict>
+		<key>C2C43E4E73EA3EF068FCAA94</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFrameworksBuildPhase</string>
+			<key>buildActionMask</key>
+			<integer>2147483647</integer>
+			<key>files</key>
+			<array/>
+			<key>runOnlyForDeploymentPostprocessing</key>
+			<integer>0</integer>
+		</dict>
+		<key>44F6AD972D853CA86815EE6C</key>
+		<dict>
+			<key>isa</key>
+			<string>XCBuildConfiguration</string>
+			<key>baseConfigurationReference</key>
+			<string>50778595AA221B068518C8A3</string>
+			<key>buildSettings</key>
+			<dict>
+				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
+				<string>$(LP_BUNDLE_ID).widget</string>
+				<key>PRODUCT_NAME</key>
+				<string>$(TARGET_NAME)</string>
+				<key>SDKROOT</key>
+				<string>iphoneos</string>
+				<key>SUPPORTED_PLATFORMS</key>
+				<string>iphoneos iphonesimulator</string>
+				<key>IPHONEOS_DEPLOYMENT_TARGET</key>
+				<string>16.2</string>
+				<key>TARGETED_DEVICE_FAMILY</key>
+				<string>1</string>
+				<key>SWIFT_VERSION</key>
+				<string>5.0</string>
+				<key>INFOPLIST_FILE</key>
+				<string>Config/Widget-Info.plist</string>
+				<key>CODE_SIGN_STYLE</key>
+				<string>Automatic</string>
+				<key>SWIFT_OPTIMIZATION_LEVEL</key>
+				<string>-Onone</string>
+				<key>ENABLE_USER_SCRIPT_SANDBOXING</key>
+				<string>YES</string>
+				<key>CLANG_ENABLE_MODULES</key>
+				<string>YES</string>
+				<key>DEBUG_INFORMATION_FORMAT</key>
+				<string>dwarf</string>
+				<key>GENERATE_INFOPLIST_FILE</key>
+				<string>NO</string>
+				<key>APPLICATION_EXTENSION_API_ONLY</key>
+				<string>YES</string>
+				<key>SKIP_INSTALL</key>
+				<string>YES</string>
+				<key>LD_RUNPATH_SEARCH_PATHS</key>
+				<array>
+					<string>$(inherited)</string>
+					<string>@executable_path/Frameworks</string>
+					<string>@executable_path/../../Frameworks</string>
+				</array>
+			</dict>
+			<key>name</key>
+			<string>Debug</string>
+		</dict>
+		<key>B6EE9AC8FBE8B0A60D4114EE</key>
+		<dict>
+			<key>isa</key>
+			<string>XCBuildConfiguration</string>
+			<key>baseConfigurationReference</key>
+			<string>50778595AA221B068518C8A3</string>
+			<key>buildSettings</key>
+			<dict>
+				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
+				<string>$(LP_BUNDLE_ID).widget</string>
+				<key>PRODUCT_NAME</key>
+				<string>$(TARGET_NAME)</string>
+				<key>SDKROOT</key>
+				<string>iphoneos</string>
+				<key>SUPPORTED_PLATFORMS</key>
+				<string>iphoneos iphonesimulator</string>
+				<key>IPHONEOS_DEPLOYMENT_TARGET</key>
+				<string>16.2</string>
+				<key>TARGETED_DEVICE_FAMILY</key>
+				<string>1</string>
+				<key>SWIFT_VERSION</key>
+				<string>5.0</string>
+				<key>INFOPLIST_FILE</key>
+				<string>Config/Widget-Info.plist</string>
+				<key>CODE_SIGN_STYLE</key>
+				<string>Automatic</string>
+				<key>SWIFT_OPTIMIZATION_LEVEL</key>
+				<string>-O</string>
+				<key>ENABLE_USER_SCRIPT_SANDBOXING</key>
+				<string>YES</string>
+				<key>CLANG_ENABLE_MODULES</key>
+				<string>YES</string>
+				<key>DEBUG_INFORMATION_FORMAT</key>
+				<string>dwarf-with-dsym</string>
+				<key>GENERATE_INFOPLIST_FILE</key>
+				<string>NO</string>
+				<key>APPLICATION_EXTENSION_API_ONLY</key>
+				<string>YES</string>
+				<key>SKIP_INSTALL</key>
+				<string>YES</string>
+				<key>LD_RUNPATH_SEARCH_PATHS</key>
+				<array>
+					<string>$(inherited)</string>
+					<string>@executable_path/Frameworks</string>
+					<string>@executable_path/../../Frameworks</string>
+				</array>
+			</dict>
+			<key>name</key>
+			<string>Release</string>
+		</dict>
+		<key>49A3AD4CF612450393AA7F0F</key>
+		<dict>
+			<key>isa</key>
+			<string>XCConfigurationList</string>
+			<key>buildConfigurations</key>
+			<array>
+				<string>44F6AD972D853CA86815EE6C</string>
+				<string>B6EE9AC8FBE8B0A60D4114EE</string>
+			</array>
+			<key>defaultConfigurationIsVisible</key>
+			<integer>0</integer>
+			<key>defaultConfigurationName</key>
+			<string>Release</string>
+		</dict>
+		<key>65E82F0804A6B3C54CC22905</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXNativeTarget</string>
+			<key>buildConfigurationList</key>
+			<string>49A3AD4CF612450393AA7F0F</string>
+			<key>buildPhases</key>
+			<array>
+				<string>8293DBA2BA75D9693487C694</string>
+				<string>C2C43E4E73EA3EF068FCAA94</string>
+			</array>
+			<key>buildRules</key>
+			<array/>
+			<key>dependencies</key>
+			<array/>
+			<key>name</key>
+			<string>LocalProxyWidget</string>
+			<key>productName</key>
+			<string>LocalProxyWidget</string>
+			<key>productReference</key>
+			<string>D70DBC5C0B936DD1CC893567</string>
+			<key>productType</key>
+			<string>com.apple.product-type.app-extension</string>
+		</dict>
 		<key>50778595AA221B068518C8A3</key>
 		<dict>
 			<key>isa</key>
@@ -591,25 +829,6 @@
 				</array>
 			</dict>
 		</dict>
-		<key>CFFF27C96089B93150F3553B</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXCopyFilesBuildPhase</string>
-			<key>buildActionMask</key>
-			<integer>2147483647</integer>
-			<key>dstPath</key>
-			<string></string>
-			<key>dstSubfolderSpec</key>
-			<integer>13</integer>
-			<key>files</key>
-			<array>
-				<string>19CF065D157C139FAFB4CF68</string>
-			</array>
-			<key>name</key>
-			<string>Embed App Extensions</string>
-			<key>runOnlyForDeploymentPostprocessing</key>
-			<integer>0</integer>
-		</dict>
 		<key>D799BAE6088A90139B415FCC</key>
 		<dict>
 			<key>isa</key>
@@ -632,6 +851,62 @@
 			<key>targetProxy</key>
 			<string>D799BAE6088A90139B415FCC</string>
 		</dict>
+		<key>37DA1F319502720C565A6FD3</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>D70DBC5C0B936DD1CC893567</string>
+			<key>settings</key>
+			<dict>
+				<key>ATTRIBUTES</key>
+				<array>
+					<string>RemoveHeadersOnCopy</string>
+				</array>
+			</dict>
+		</dict>
+		<key>C4532E8DE03769C00B003E11</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXContainerItemProxy</string>
+			<key>containerPortal</key>
+			<string>98F54143AB4E86B28C3AFEE0</string>
+			<key>proxyType</key>
+			<integer>1</integer>
+			<key>remoteGlobalIDString</key>
+			<string>65E82F0804A6B3C54CC22905</string>
+			<key>remoteInfo</key>
+			<string>LocalProxyWidget</string>
+		</dict>
+		<key>C59CD1604D3E7617A5E4BD5B</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXTargetDependency</string>
+			<key>target</key>
+			<string>65E82F0804A6B3C54CC22905</string>
+			<key>targetProxy</key>
+			<string>C4532E8DE03769C00B003E11</string>
+		</dict>
+		<key>CFFF27C96089B93150F3553B</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXCopyFilesBuildPhase</string>
+			<key>buildActionMask</key>
+			<integer>2147483647</integer>
+			<key>dstPath</key>
+			<string></string>
+			<key>dstSubfolderSpec</key>
+			<integer>13</integer>
+			<key>files</key>
+			<array>
+				<string>19CF065D157C139FAFB4CF68</string>
+				<string>37DA1F319502720C565A6FD3</string>
+			</array>
+			<key>name</key>
+			<string>Embed App Extensions</string>
+			<key>runOnlyForDeploymentPostprocessing</key>
+			<integer>0</integer>
+		</dict>
 		<key>FBDC4F23F93125BBEEAE800C</key>
 		<dict>
 			<key>isa</key>
@@ -640,6 +915,7 @@
 			<array>
 				<string>2C9AE1236E9A0F14EDB2D1F8</string>
 				<string>3F1742CAD5912A5C74B910AB</string>
+				<string>D70DBC5C0B936DD1CC893567</string>
 			</array>
 			<key>name</key>
 			<string>Products</string>
@@ -654,7 +930,10 @@
 			<array>
 				<string>696126B6EFE424C167C72785</string>
 				<string>C125CD6FD6C744B3771F66D7</string>
+				<string>E27FBB5526F485AAD18139BB</string>
+				<string>97FC5441CCF0FDCFBAFD27B4</string>
 				<string>A78D6EAF08882D07996C1B88</string>
+				<string>A4517F0D96D7D249EB781B6D</string>
 				<string>372DAC67C671EEB78917FE00</string>
 				<string>F705CF5B98FD8D189532FEA6</string>
 				<string>2A5DB29DDFAAE8B99E64B093</string>
@@ -740,6 +1019,7 @@
 			<array>
 				<string>F94E1037DB1EEF4E80B844CB</string>
 				<string>E7A9AAA879235F2C40D798A6</string>
+				<string>65E82F0804A6B3C54CC22905</string>
 			</array>
 		</dict>
 	</dict>

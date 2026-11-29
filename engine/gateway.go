@@ -20,10 +20,29 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const tunQueueCapacity = 1024
+
+const (
+	// Accepted tunnel TCP endpoints probe silent clients (sleeping laptops,
+	// removed peers) so their relays and outbound sockets are reclaimed.
+	gatewayKeepaliveIdle     = 60 * time.Second
+	gatewayKeepaliveInterval = 30 * time.Second
+	gatewayKeepaliveCount    = 4
+	// The forwarder never reuses 4-tuples quickly; a shorter TIME_WAIT frees
+	// closed endpoint state sooner than gVisor's 60 s default.
+	gatewayTimeWait = 15 * time.Second
+	// Upper bound on concurrent tunnel UDP flows (each owns an outbound
+	// socket, two goroutines and relay buffers).
+	gatewayUDPFlowLimit = 1024
+	gatewayUDPIdle      = 60 * time.Second
+	// Plain DNS through the tunnel is request/response; release the flow
+	// soon after the exchange instead of holding it for the generic idle time.
+	gatewayDNSIdle = 5 * time.Second
+)
 
 type gateway struct {
 	echo     *echoRelay
@@ -36,6 +55,7 @@ type gateway struct {
 	cancel   context.CancelFunc
 	done     <-chan struct{}
 	mtu      int
+	udpFlows atomic.Int32
 	once     sync.Once
 	workerMu sync.Mutex
 	workers  sync.WaitGroup
@@ -54,6 +74,21 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); e != nil {
 		g.Close()
 		return nil, fmt.Errorf("TCP maximum retransmission timeout: %s", e)
+	}
+	sack := tcpip.TCPSACKEnabled(true)
+	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
+		g.Close()
+		return nil, fmt.Errorf("TCP SACK: %s", e)
+	}
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); e != nil {
+		g.Close()
+		return nil, fmt.Errorf("TCP receive buffer moderation: %s", e)
+	}
+	timeWait := tcpip.TCPTimeWaitTimeoutOption(gatewayTimeWait)
+	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &timeWait); e != nil {
+		g.Close()
+		return nil, fmt.Errorf("TCP TIME_WAIT timeout: %s", e)
 	}
 	if e := g.stack.CreateNIC(1, g.ep); e != nil {
 		g.Close()
@@ -110,16 +145,24 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 	g.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tf.HandlePacket)
 	uf := udp.NewForwarder(g.stack, func(r *udp.ForwarderRequest) {
 		id := r.ID()
+		if g.udpFlows.Add(1) > gatewayUDPFlowLimit {
+			// Drop the datagram without creating an endpoint; the client retries.
+			g.udpFlows.Add(-1)
+			return
+		}
 		var wq waiter.Queue
 		ep, e := r.CreateEndpoint(&wq)
 		if e != nil {
+			g.udpFlows.Add(-1)
 			return
 		}
 		c := gonet.NewUDPConn(&wq, ep)
 		if !s.trackKind(c, "wireguard") {
+			g.udpFlows.Add(-1)
 			return
 		}
 		if !g.run(func() {
+			defer g.udpFlows.Add(-1)
 			defer s.untrack(c)
 			if g.dns.intercepts(id.LocalPort) {
 				g.serveDNS(s, c, id, "UDP")
@@ -150,12 +193,13 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 			done := make(chan struct{})
 			meter, release := s.meterHost(peer, meterHost)
 			defer release()
+			idle := gatewayUDPIdleTimeout(id.LocalPort)
 			copyPackets := func(dst, src net.Conn, upload bool) {
 				pooled := udpBuffers.Get().(*[]byte)
 				defer udpBuffers.Put(pooled)
 				b := *pooled
 				for {
-					src.SetReadDeadline(time.Now().Add(60 * time.Second))
+					src.SetReadDeadline(time.Now().Add(idle))
 					n, e := src.Read(b)
 					if e != nil {
 						return
@@ -177,6 +221,7 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 			remote.Close()
 			<-done
 		}) {
+			g.udpFlows.Add(-1)
 			s.untrack(c)
 		}
 	})
@@ -195,6 +240,13 @@ func (g *gateway) resolveDestination(s *service, peer, ip, target string) (flowD
 	return target, ip
 }
 
+func gatewayUDPIdleTimeout(port uint16) time.Duration {
+	if port == 53 {
+		return gatewayDNSIdle
+	}
+	return gatewayUDPIdle
+}
+
 func acceptGatewayTCP(r *tcp.ForwarderRequest) *gonet.TCPConn {
 	var wq waiter.Queue
 	ep, err := r.CreateEndpoint(&wq)
@@ -202,7 +254,17 @@ func acceptGatewayTCP(r *tcp.ForwarderRequest) *gonet.TCPConn {
 	if err != nil {
 		return nil
 	}
+	enableGatewayKeepalive(ep)
 	return gonet.NewTCPConn(&wq, ep)
+}
+
+func enableGatewayKeepalive(ep tcpip.Endpoint) {
+	idle := tcpip.KeepaliveIdleOption(gatewayKeepaliveIdle)
+	interval := tcpip.KeepaliveIntervalOption(gatewayKeepaliveInterval)
+	ep.SetSockOpt(&idle)
+	ep.SetSockOpt(&interval)
+	ep.SetSockOptInt(tcpip.KeepaliveCountOption, gatewayKeepaliveCount)
+	ep.SocketOptions().SetKeepAlive(true)
 }
 
 func (g *gateway) File() *os.File           { return nil }

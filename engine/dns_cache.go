@@ -16,6 +16,11 @@ const (
 	dnsCacheMinTTL        = 5 * time.Second
 	dnsCacheMaxTTL        = 1 * time.Hour
 	dnsCacheNegMaxTTL     = 5 * time.Minute
+	// RFC 8767 serve-stale: an expired positive answer may be returned (with
+	// dnsCacheStaleTTL) for this long while a background refresh runs, so a
+	// cellular round trip never sits in front of a popular name.
+	dnsCacheStaleWindow = 10 * time.Minute
+	dnsCacheStaleTTL    = 30
 	dnsHostMapMaxEntries  = 2048
 	dnsHostMapMinTTL      = 10 * time.Minute
 	dnsHostMapMaxTTL      = 2 * time.Hour
@@ -39,6 +44,8 @@ type dnsCacheEntry struct {
 	ttls      []dnsTTLField
 	storedAt  time.Time
 	expiresAt time.Time
+	// staleUntil is expiresAt for answers that must not be served stale.
+	staleUntil time.Time
 }
 
 type dnsCache struct {
@@ -76,41 +83,47 @@ func (c *dnsCache) len() int {
 	return len(c.entries)
 }
 
-func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question) ([]byte, dnsmessage.Header, bool) {
+// get returns a cached response rewritten for header's ID. stale reports an
+// expired answer served within the serve-stale window; the caller should
+// refresh it.
+func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question) (wire []byte, respHeader dnsmessage.Header, stale bool, ok bool) {
 	if c == nil {
-		return nil, dnsmessage.Header{}, false
+		return nil, dnsmessage.Header{}, false, false
 	}
 	key, ok := makeDNSCacheKey(header, questions)
 	if !ok {
-		return nil, dnsmessage.Header{}, false
+		return nil, dnsmessage.Header{}, false, false
 	}
 	now := c.now()
 	c.mu.Lock()
 	entry, found := c.entries[key]
 	if !found {
 		c.mu.Unlock()
-		return nil, dnsmessage.Header{}, false
+		return nil, dnsmessage.Header{}, false, false
 	}
-	if !now.Before(entry.expiresAt) {
+	if !now.Before(entry.staleUntil) {
 		delete(c.entries, key)
 		c.mu.Unlock()
-		return nil, dnsmessage.Header{}, false
+		return nil, dnsmessage.Header{}, false, false
 	}
 	c.mu.Unlock()
+	stale = !now.Before(entry.expiresAt)
 
 	out := bytes.Clone(entry.wire)
 	binary.BigEndian.PutUint16(out[0:2], header.ID)
 	elapsed := uint32(max(int64(0), int64(now.Sub(entry.storedAt)/time.Second)))
 	for _, f := range entry.ttls {
 		rem := uint32(0)
-		if f.origTTL > elapsed {
+		if stale {
+			rem = dnsCacheStaleTTL
+		} else if f.origTTL > elapsed {
 			rem = f.origTTL - elapsed
 		}
 		binary.BigEndian.PutUint32(out[f.offset:f.offset+4], rem)
 	}
-	respHeader := entry.header
+	respHeader = entry.header
 	respHeader.ID = header.ID
-	return out, respHeader, true
+	return out, respHeader, stale, true
 }
 
 func (c *dnsCache) put(queryHeader dnsmessage.Header, questions []dnsmessage.Question, respHeader dnsmessage.Header, wire []byte) {
@@ -144,12 +157,16 @@ func (c *dnsCache) put(queryHeader dnsmessage.Header, questions []dnsmessage.Que
 		storedAt:  now,
 		expiresAt: now.Add(ttl),
 	}
+	entry.staleUntil = entry.expiresAt
+	if respHeader.RCode == dnsmessage.RCodeSuccess {
+		entry.staleUntil = entry.expiresAt.Add(dnsCacheStaleWindow)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= dnsCacheMaxEntries {
 		for k, v := range c.entries {
-			if !now.Before(v.expiresAt) {
+			if !now.Before(v.staleUntil) {
 				delete(c.entries, k)
 			}
 		}

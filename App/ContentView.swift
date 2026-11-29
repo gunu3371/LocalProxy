@@ -72,6 +72,13 @@ struct ServerOverviewView: View {
                 Text(model.mode == 2 ? "VPN 권한과 Network Extension 서명이 필요합니다. 이 모드는 서버 실행 가능성을 검증하며 iPhone 전체 트래픽을 터널로 보내지 않습니다." : model.mode == 1 ? "위치 업데이트를 실행 유지에 사용합니다. 좌표는 저장하거나 전송하지 않습니다. 정지·잠금 상태에서 지속 실행은 실기기 검증이 필요합니다." : "앱을 화면에 연 상태에서 기본 통신을 먼저 확인하세요.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section {
+                Toggle("잠금 화면 Live Activity", isOn: $model.liveActivityEnabled)
+            } footer: {
+                Text(model.liveActivityAvailable
+                     ? "서버 실행 중 잠금 화면과 Dynamic Island에 WireGuard 연결 수, 속도, 출구 상태를 표시합니다. 앱이 실행 중일 때만 갱신되며, 갱신이 1분 넘게 멈추면 오래된 정보로 표시됩니다. iOS 정책상 최대 8시간 후 종료됩니다."
+                     : "설정 → LocalProxy에서 실시간 현황을 허용하면 사용할 수 있습니다(iOS 16.2 이상).")
+            }
             ResourceUsageSection(store: model.resourceMetrics)
             Section("네트워크 주소") {
                 if model.addresses.isEmpty { Text("연결 주소 없음 · 핫스팟 또는 USB 연결을 확인하세요.").foregroundStyle(.secondary) }
@@ -175,8 +182,12 @@ struct WireGuardClientsView: View {
                     Text("1380").tag(1380)
                     Text("1420").tag(1420)
                 }.disabled(model.running || model.busy)
+                Picker("Keepalive", selection: $model.persistentKeepalive) {
+                    Text("25초 · 기본값").tag(25)
+                    Text("끄기 · 배터리 절약").tag(0)
+                }
             } header: { Text("터널 설정") } footer: {
-                Text("서버를 중지한 뒤 변경하세요. 변경 후 클라이언트 설정을 다시 가져와야 합니다. 큰 값을 사용할 때 연결이 불안정하면 1280으로 되돌리세요.")
+                Text("MTU는 서버를 중지한 뒤 변경하세요. 변경 후 클라이언트 설정을 다시 가져와야 합니다. 큰 값을 사용할 때 연결이 불안정하면 1280으로 되돌리세요. Keepalive는 내보내는 설정에만 적용되며, 같은 공유기·USB에서는 꺼도 되고 iPhone 무선이 덜 깨어납니다. 끄면 클라이언트가 보낼 트래픽이 없을 때 핸드셰이크 표시가 늦게 갱신됩니다.")
             }
             Section {
                 if model.clients.isEmpty { Text("등록된 클라이언트가 없습니다. + 버튼으로 추가하세요.").foregroundStyle(.secondary) }
