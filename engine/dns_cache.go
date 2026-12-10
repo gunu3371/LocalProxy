@@ -12,25 +12,30 @@ import (
 )
 
 const (
-	dnsCacheMaxEntries    = 1024
-	dnsCacheMinTTL        = 5 * time.Second
-	dnsCacheMaxTTL        = 1 * time.Hour
-	dnsCacheNegMaxTTL     = 5 * time.Minute
+	dnsTypeSVCB  dnsmessage.Type = 64
+	dnsTypeHTTPS dnsmessage.Type = 65
+
+	dnsCacheMaxEntries = 1024
+	dnsCacheMinTTL     = 5 * time.Second
+	dnsCacheMaxTTL     = 1 * time.Hour
+	dnsCacheNegMaxTTL  = 5 * time.Minute
 	// RFC 8767 serve-stale: an expired positive answer may be returned (with
 	// dnsCacheStaleTTL) for this long while a background refresh runs, so a
 	// cellular round trip never sits in front of a popular name.
-	dnsCacheStaleWindow = 10 * time.Minute
-	dnsCacheStaleTTL    = 30
-	dnsHostMapMaxEntries  = 2048
-	dnsHostMapMinTTL      = 10 * time.Minute
-	dnsHostMapMaxTTL      = 2 * time.Hour
+	dnsCacheStaleWindow  = 10 * time.Minute
+	dnsCacheStaleTTL     = 30
+	dnsHostMapMaxEntries = 2048
+	dnsHostMapMinTTL     = 10 * time.Minute
+	dnsHostMapMaxTTL     = 2 * time.Hour
 )
 
 type dnsCacheKey struct {
-	name   string
-	qtype  dnsmessage.Type
-	qclass dnsmessage.Class
-	cd     bool
+	name     string
+	qtype    dnsmessage.Type
+	qclass   dnsmessage.Class
+	cd       bool
+	edns     bool
+	dnssecOK bool
 }
 
 type dnsTTLField struct {
@@ -61,17 +66,42 @@ func newDNSCache() *dnsCache {
 	}
 }
 
-func makeDNSCacheKey(header dnsmessage.Header, questions []dnsmessage.Question) (dnsCacheKey, bool) {
+func makeDNSCacheKey(query []byte, header dnsmessage.Header, questions []dnsmessage.Question) (dnsCacheKey, bool) {
 	if header.OpCode != 0 || !header.RecursionDesired || len(questions) != 1 {
 		return dnsCacheKey{}, false
 	}
 	q := questions[0]
-	return dnsCacheKey{
+	key := dnsCacheKey{
 		name:   strings.ToLower(q.Name.String()),
 		qtype:  q.Type,
 		qclass: q.Class,
 		cd:     header.CheckingDisabled,
-	}, true
+	}
+	if len(query) < dnsHeaderSize {
+		return dnsCacheKey{}, false
+	}
+	if binary.BigEndian.Uint16(query[10:12]) == 0 {
+		return key, true
+	}
+	var p dnsmessage.Parser
+	if _, err := p.Start(query); err != nil || p.SkipAllQuestions() != nil ||
+		p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return dnsCacheKey{}, false
+	}
+	for {
+		h, err := p.AdditionalHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return key, true
+		}
+		if err != nil || p.SkipAdditional() != nil {
+			return dnsCacheKey{}, false
+		}
+		if h.Type == dnsmessage.TypeOPT {
+			key.edns = true
+			key.dnssecOK = h.TTL&0x8000 != 0
+			return key, true
+		}
+	}
 }
 
 func (c *dnsCache) len() int {
@@ -83,14 +113,23 @@ func (c *dnsCache) len() int {
 	return len(c.entries)
 }
 
+func (c *dnsCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 // get returns a cached response rewritten for header's ID. stale reports an
 // expired answer served within the serve-stale window; the caller should
 // refresh it.
-func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question) (wire []byte, respHeader dnsmessage.Header, stale bool, ok bool) {
+func (c *dnsCache) get(query []byte, header dnsmessage.Header, questions []dnsmessage.Question) (wire []byte, respHeader dnsmessage.Header, stale bool, ok bool) {
 	if c == nil {
 		return nil, dnsmessage.Header{}, false, false
 	}
-	key, ok := makeDNSCacheKey(header, questions)
+	key, ok := makeDNSCacheKey(query, header, questions)
 	if !ok {
 		return nil, dnsmessage.Header{}, false, false
 	}
@@ -110,7 +149,7 @@ func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question
 	stale = !now.Before(entry.expiresAt)
 
 	out := bytes.Clone(entry.wire)
-	binary.BigEndian.PutUint16(out[0:2], header.ID)
+	rewriteDNSResponse(out, query, header.ID)
 	elapsed := uint32(max(int64(0), int64(now.Sub(entry.storedAt)/time.Second)))
 	for _, f := range entry.ttls {
 		rem := uint32(0)
@@ -118,6 +157,8 @@ func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question
 			rem = dnsCacheStaleTTL
 		} else if f.origTTL > elapsed {
 			rem = f.origTTL - elapsed
+		} else if f.origTTL > 0 {
+			rem = 1
 		}
 		binary.BigEndian.PutUint32(out[f.offset:f.offset+4], rem)
 	}
@@ -126,15 +167,11 @@ func (c *dnsCache) get(header dnsmessage.Header, questions []dnsmessage.Question
 	return out, respHeader, stale, true
 }
 
-func (c *dnsCache) put(queryHeader dnsmessage.Header, questions []dnsmessage.Question, respHeader dnsmessage.Header, wire []byte) {
+func (c *dnsCache) put(key dnsCacheKey, respHeader dnsmessage.Header, wire []byte) {
 	if c == nil || respHeader.Truncated {
 		return
 	}
 	if respHeader.RCode != dnsmessage.RCodeSuccess && respHeader.RCode != dnsmessage.RCodeNameError {
-		return
-	}
-	key, ok := makeDNSCacheKey(queryHeader, questions)
-	if !ok {
 		return
 	}
 	ttls, minTTL, ok := scanDNSTTLs(wire)
@@ -185,6 +222,24 @@ func (c *dnsCache) put(queryHeader dnsmessage.Header, questions []dnsmessage.Que
 		}
 	}
 	c.entries[key] = entry
+}
+
+// Rewrite only the first question's label bytes, preserving offsets used by
+// compression pointers elsewhere in the response.
+func rewriteDNSResponse(out, query []byte, id uint16) {
+	binary.BigEndian.PutUint16(out[:2], id)
+	if binary.BigEndian.Uint16(out[4:6]) != 1 {
+		return
+	}
+	for off := dnsHeaderSize; off < len(out) && off < len(query); {
+		size := int(query[off])
+		end := off + 1 + size
+		if size == 0 || size > 63 || out[off] != query[off] || end > len(out) || end > len(query) {
+			return
+		}
+		copy(out[off+1:end], query[off+1:end])
+		off = end
+	}
 }
 
 // scanDNSTTLs walks a wire-format DNS response and returns the byte offset and
@@ -314,6 +369,7 @@ func (t *dnsHostTable) recordResponse(client string, wire []byte) {
 		ttl time.Duration
 	}
 	var found []ipRecord
+answerLoop:
 	for {
 		ah, err := p.AnswerHeader()
 		if err != nil {
@@ -325,24 +381,37 @@ func (t *dnsHostTable) recordResponse(client string, wire []byte) {
 		} else if ttl > dnsHostMapMaxTTL {
 			ttl = dnsHostMapMaxTTL
 		}
-		switch ah.Type {
-		case dnsmessage.TypeA:
-			if r, err := p.AResource(); err == nil {
-				found = append(found, ipRecord{ip: netip.AddrFrom4(r.A).String(), ttl: ttl})
+		switch {
+		case ah.Type == dnsmessage.TypeA && ah.Length == 4:
+			r, err := p.AResource()
+			if err != nil {
+				break answerLoop
 			}
-		case dnsmessage.TypeAAAA:
-			if r, err := p.AAAAResource(); err == nil {
-				found = append(found, ipRecord{ip: netip.AddrFrom16(r.AAAA).String(), ttl: ttl})
+			found = append(found, ipRecord{ip: netip.AddrFrom4(r.A).String(), ttl: ttl})
+		case ah.Type == dnsmessage.TypeAAAA && ah.Length == 16:
+			r, err := p.AAAAResource()
+			if err != nil {
+				break answerLoop
+			}
+			found = append(found, ipRecord{ip: netip.AddrFrom16(r.AAAA).String(), ttl: ttl})
+		case ah.Type == dnsTypeSVCB || ah.Type == dnsTypeHTTPS:
+			r, err := p.UnknownResource()
+			if err != nil {
+				break answerLoop
+			}
+			for _, ip := range dnsServiceBindingHints(r.Data) {
+				found = append(found, ipRecord{ip: ip.String(), ttl: ttl})
 			}
 		default:
 			if p.SkipAnswer() != nil {
-				break
+				break answerLoop
 			}
 		}
 	}
 	if len(found) == 0 {
 		return
 	}
+	found = found[:min(len(found), dnsHostMapMaxEntries)]
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -373,6 +442,63 @@ func (t *dnsHostTable) recordResponse(client string, wire []byte) {
 			expiresAt: now.Add(rec.ttl),
 		}
 	}
+}
+
+// dnsServiceBindingHints reads address hints from ServiceMode RDATA (RFC 9460).
+func dnsServiceBindingHints(data []byte) []netip.Addr {
+	if len(data) < 3 || binary.BigEndian.Uint16(data[:2]) == 0 {
+		return nil
+	}
+	data = data[2:]
+	// TargetName is an uncompressed DNS name, at most 255 bytes on the wire.
+	for off := 0; ; {
+		if off >= min(len(data), 255) {
+			return nil
+		}
+		labelLen := int(data[off])
+		if labelLen == 0 {
+			data = data[off+1:]
+			break
+		}
+		if labelLen > 63 {
+			return nil
+		}
+		off += 1 + labelLen
+	}
+
+	var hints []netip.Addr
+	lastKey := -1
+	for len(data) > 0 {
+		if len(data) < 4 {
+			return nil
+		}
+		key := int(binary.BigEndian.Uint16(data[:2]))
+		size := int(binary.BigEndian.Uint16(data[2:4]))
+		data = data[4:]
+		if key <= lastKey || size > len(data) {
+			return nil
+		}
+		lastKey = key
+		value := data[:size]
+		data = data[size:]
+		switch key {
+		case 4: // ipv4hint
+			if size == 0 || size%4 != 0 {
+				return nil
+			}
+			for ; len(value) > 0; value = value[4:] {
+				hints = append(hints, netip.AddrFrom4([4]byte(value)))
+			}
+		case 6: // ipv6hint
+			if size == 0 || size%16 != 0 {
+				return nil
+			}
+			for ; len(value) > 0; value = value[16:] {
+				hints = append(hints, netip.AddrFrom16([16]byte(value)))
+			}
+		}
+	}
+	return hints
 }
 
 func (t *dnsHostTable) len() int {

@@ -11,7 +11,7 @@ def add(key, isa, **props):
 def ref(path,kind): return add('file:'+path,'PBXFileReference',lastKnownFileType=kind,path=path,sourceTree='<group>')
 shared=[ref('Shared/ProcessUsage.swift','sourcecode.swift'),ref('Shared/WireGuardQR.swift','sourcecode.swift'),ref('Shared/WireGuardPeer.swift','sourcecode.swift'),ref('Shared/Engine.swift','sourcecode.swift'),ref('Shared/Engine.h','sourcecode.c.h')]
 activity=ref('Shared/LiveActivityAttributes.swift','sourcecode.swift')
-app=[ref('App/LocalProxyApp.swift','sourcecode.swift'),ref('App/ContentView.swift','sourcecode.swift'),ref('App/LiveActivityController.swift','sourcecode.swift'),activity]
+app=[ref('App/LocalProxyApp.swift','sourcecode.swift'),ref('App/ContentView.swift','sourcecode.swift'),ref('App/LiveActivityController.swift','sourcecode.swift'),ref('App/LocalProxyIntents.swift','sourcecode.swift'),activity]
 widget=[ref('Widget/LocalProxyWidgetBundle.swift','sourcecode.swift'),activity]
 ext=[ref('Extension/PacketTunnelProvider.swift','sourcecode.swift')]
 framework=ref('engine/build/LocalProxyEngine.xcframework','wrapper.xcframework')
@@ -25,9 +25,26 @@ for name,files,kind in specs:
     source=add(name+':sources','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fwfiles=[] if kind=='widget' else [add(name+':framework','PBXBuildFile',fileRef=framework)]
     frameworks=add(name+':frameworks','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=fwfiles,runOnlyForDeploymentPostprocessing=0)
+    phases=[source,frameworks]
+    if kind=='app':
+        # Generate the app plist in DerivedData so the URL scheme works in both variants.
+        info_script = r"""set -eu
+cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleURLTypes array' \
+    -c 'Add :CFBundleURLTypes:0 dict' \
+    -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array' \
+    -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string localproxy' "$SCRIPT_OUTPUT_FILE_0"
+"""
+        phases.insert(0,add(name+':app-info','PBXShellScriptBuildPhase',buildActionMask=2147483647,
+                            files=[],inputPaths=['$(SRCROOT)/Config/App-Info.plist'],
+                            outputPaths=['$(DERIVED_FILE_DIR)/LocalProxy-App-Info.plist'],
+                            name='Register LocalProxy URL scheme',runOnlyForDeploymentPostprocessing=0,
+                            shellPath='/bin/sh',shellScript=info_script))
     configs=[]
     for config in ['Debug','Release']:
         settings={'PRODUCT_BUNDLE_IDENTIFIER':'$(LP_BUNDLE_ID)'+{'app':'','tunnel':'.tunnel','widget':'.widget'}[kind],'PRODUCT_NAME':'$(TARGET_NAME)','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','IPHONEOS_DEPLOYMENT_TARGET':'16.0','TARGETED_DEVICE_FAMILY':'1','SWIFT_VERSION':'5.0','SWIFT_OBJC_BRIDGING_HEADER':'Shared/Engine.h','INFOPLIST_FILE':'Config/'+('Tunnel' if isext else 'App')+'-Info.plist','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Config/'+('Tunnel' if isext else 'App')+'.entitlements','OTHER_LDFLAGS':['$(inherited)','-lresolv'],'SWIFT_OPTIMIZATION_LEVEL':'-Onone' if config=='Debug' else '-O','ENABLE_USER_SCRIPT_SANDBOXING':'YES','CLANG_ENABLE_MODULES':'YES','DEBUG_INFORMATION_FORMAT':'dwarf' if config=='Debug' else 'dwarf-with-dsym','GENERATE_INFOPLIST_FILE':'NO'}
+        if kind=='app':
+            settings['INFOPLIST_FILE']='$(DERIVED_FILE_DIR)/LocalProxy-App-Info.plist'
         if direct and kind=='app':
             settings['CODE_SIGN_ENTITLEMENTS']='Config/Direct.entitlements'
             settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS']='$(inherited) LP_DIRECT'
@@ -38,7 +55,7 @@ for name,files,kind in specs:
             settings.update({'INFOPLIST_FILE':'Config/Widget-Info.plist','IPHONEOS_DEPLOYMENT_TARGET':'16.2','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@executable_path/../../Frameworks']})
         configs.append(add(name+config,'XCBuildConfiguration',baseConfigurationReference=uid('file:Config/Base.xcconfig'),buildSettings=settings,name=config))
     cfg=add(name+':configs','XCConfigurationList',buildConfigurations=configs,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
-    targets.append(add(name+':target','PBXNativeTarget',buildConfigurationList=cfg,buildPhases=[source,frameworks],buildRules=[],dependencies=[],name=name,productName=name,productReference=product,productType='com.apple.product-type.app-extension' if isext else 'com.apple.product-type.application'))
+    targets.append(add(name+':target','PBXNativeTarget',buildConfigurationList=cfg,buildPhases=phases,buildRules=[],dependencies=[],name=name,productName=name,productReference=product,productType='com.apple.product-type.app-extension' if isext else 'com.apple.product-type.application'))
 base=ref('Config/Base.xcconfig','text.xcconfig')
 embedfiles=[];deps=[]
 for i,(name,_,kind) in enumerate(specs):

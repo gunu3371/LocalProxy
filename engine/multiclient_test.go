@@ -21,7 +21,7 @@ func TestTwoWireGuardClients(t *testing.T) {
 	ap, apub := pair(t)
 	bp, bpub := pair(t)
 	port := freePort(t, "udp")
-	if e := start(Config{PrivateKey: sp, WireGuardPort: port, SOCKSPort: freePort(t, "tcp"), Peers: []PeerConfig{{apub, "10.77.0.2", "fd77::2"}, {bpub, "10.77.0.3", "fd77::3"}}}); e != nil {
+	if e := start(Config{PrivateKey: sp, WireGuardPort: port, Peers: []PeerConfig{{PublicKey: apub, IPv4: "10.77.0.2", IPv6: "fd77::2"}, {PublicKey: bpub, IPv4: "10.77.0.3", IPv6: "fd77::3"}}}); e != nil {
 		t.Fatal(e)
 	}
 	defer func() { current.stop(); current = nil }()

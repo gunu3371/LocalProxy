@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/http2"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -30,13 +31,22 @@ const (
 	dnsMessageMax       = 65535
 	dnsUDPQueryMax      = 4096
 	dnsTimeout          = 5 * time.Second
-	dnsUDPIdle          = 3 * time.Second
+	dnsUDPIdle          = dnsTimeout + time.Second
 	dnsTCPIdle          = 60 * time.Second
 	dnsPerConnInFlight  = 16
 	dnsDoTMaxIdleConns  = 4
 	dnsDoTIdleTimeout   = 30 * time.Second
 	dnsErrorLogInterval = 2 * time.Second
-	dnsRecentQueryMax   = 5
+	dnsRecentQueryMax   = 100
+
+	// Send the same DoH query on the second connection if the first has not
+	// answered by then. Cellular lookups normally finish well under this.
+	dnsDoHHedgeDelay = 1 * time.Second
+	// HTTP/2 health check: ping a connection that has received nothing for
+	// dnsDoHReadIdle and drop it if the ping is unanswered, instead of
+	// queueing every later query on a dead connection.
+	dnsDoHReadIdle    = 3 * time.Second
+	dnsDoHPingTimeout = 2 * time.Second
 )
 
 var dnsUDPBuffers = sync.Pool{New: func() any { b := make([]byte, dnsUDPQueryMax); return &b }}
@@ -73,31 +83,40 @@ type DNSStatus struct {
 }
 
 type dnsForwarder struct {
-	config      DNSConfig
-	dial        func(context.Context, string, string) (net.Conn, error)
-	addr        string
-	tls         *tls.Config
-	http        *http.Client
-	pending     chan struct{}
-	cache       *dnsCache
-	hosts       *dnsHostTable
-	queries     atomic.Int64
-	cacheHits   atomic.Int64
-	errCount    atomic.Int64
-	recentMu    sync.Mutex
-	recent      []DNSQueryLog
-	nextQueryID uint64
-	dotMu       sync.Mutex
-	dotIdle     []dotIdleConn
-	dotClosed   bool
-	lastErrLog  atomic.Int64
-	flightMu    sync.Mutex
-	flights     map[dnsFlightKey]*dnsFlight
+	config         DNSConfig
+	dial           func(context.Context, string, string) (net.Conn, error)
+	addr           string
+	tls            *tls.Config
+	http           *http.Client
+	pending        chan struct{}
+	cache          *dnsCache
+	hosts          *dnsHostTable
+	queries        atomic.Int64
+	cacheHits      atomic.Int64
+	errCount       atomic.Int64
+	recentMu       sync.Mutex
+	recent         []DNSQueryLog
+	nextQueryID    uint64
+	dotMu          sync.Mutex
+	dotIdle        []dotIdleConn
+	dotClosed      bool
+	lastErrLog     atomic.Int64
+	flightMu       sync.Mutex
+	flights        map[dnsFlightKey]*dnsFlight
+	staleFailUntil map[dnsFlightKey]time.Time
 	// Background stale refreshes live until close.
 	bgMu     sync.Mutex
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bg       sync.WaitGroup
+	// Two DoH clients own separate HTTP/2 connections. A query that is still
+	// unanswered after dnsDoHHedgeDelay is repeated on the other one, so a
+	// connection stalled behind cellular congestion or loss does not fail
+	// every multiplexed lookup until the timeout.
+	doh     [2]*http.Client
+	dohTLS  *tls.Config
+	dohLane atomic.Uint32
+	profiler *latencyProfiler
 }
 
 func (f *dnsForwarder) stats() DNSStatus {
@@ -136,10 +155,14 @@ func (f *dnsForwarder) recordQuery(questions []dnsmessage.Question, rcode dnsmes
 		LatencyMs: latencyMs,
 		Timestamp: time.Now().Unix(),
 	}
-	f.recent = append([]DNSQueryLog{entry}, f.recent...)
-	if len(f.recent) > dnsRecentQueryMax {
-		f.recent = f.recent[:dnsRecentQueryMax]
+	if f.recent == nil {
+		f.recent = make([]DNSQueryLog, 0, dnsRecentQueryMax)
 	}
+	if len(f.recent) < dnsRecentQueryMax {
+		f.recent = f.recent[:len(f.recent)+1]
+	}
+	copy(f.recent[1:], f.recent)
+	f.recent[0] = entry
 	f.recentMu.Unlock()
 }
 
@@ -163,9 +186,9 @@ func dnsTypeString(t dnsmessage.Type) string {
 		return "SRV"
 	case dnsmessage.TypeTXT:
 		return "TXT"
-	case 65:
+	case dnsTypeHTTPS:
 		return "HTTPS"
-	case 64:
+	case dnsTypeSVCB:
 		return "SVCB"
 	default:
 		return fmt.Sprintf("TYPE(%d)", t)
@@ -190,22 +213,15 @@ func newDNSForwarder(config DNSConfig, dial func(context.Context, string, string
 			}
 		}
 		f.addr = u.String()
-		f.http = &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-					ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
-					defer cancel()
-					return dial(ctx, network, address)
-				},
-				ForceAttemptHTTP2:   true,
-				DisableCompression:  true,
-				TLSHandshakeTimeout: dnsTimeout,
-				IdleConnTimeout:     30 * time.Second,
-				MaxIdleConns:        4,
-				MaxIdleConnsPerHost: 4,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		f.dohTLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		for i := range f.doh {
+			client, err := newDoHClient(dial, f.dohTLS)
+			if err != nil {
+				return nil, err
+			}
+			f.doh[i] = client
 		}
+		f.http = f.doh[0]
 	case "plain", "dot":
 		port := "53"
 		if config.Mode == "dot" {
@@ -229,6 +245,21 @@ func newDNSForwarder(config DNSConfig, dial func(context.Context, string, string
 	return f, nil
 }
 
+func (f *dnsForwarder) flushCache() {
+	if f == nil {
+		return
+	}
+	f.flightMu.Lock()
+	f.cache.clear()
+	clear(f.staleFailUntil)
+	// Existing callers can finish waiting, but a new query starts a new exchange.
+	clear(f.flights)
+	f.flightMu.Unlock()
+	if f.config.Mode != "" {
+		logf("DNS cache flushed")
+	}
+}
+
 func (f *dnsForwarder) close() {
 	if f == nil {
 		return
@@ -239,8 +270,10 @@ func (f *dnsForwarder) close() {
 	}
 	f.bgMu.Unlock()
 	f.bg.Wait()
-	if f.http != nil {
-		f.http.CloseIdleConnections()
+	for _, client := range f.doh {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
 	}
 	f.dotMu.Lock()
 	f.dotClosed = true
@@ -339,15 +372,20 @@ func (g *gateway) serveDNS(s *service, c net.Conn, id stack.TransportEndpointID,
 		case <-g.done:
 			return
 		}
+		dns := g.currentDNS()
+		if dns == nil || dns.config.Mode == "" {
+			<-sem
+			return
+		}
 		wg.Add(1)
 		go func(q []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			reply := g.dns.answer(g.ctx, q, isTCP, g.mtu-48)
+			reply := dns.answer(g.ctx, q, isTCP, g.mtu-48)
 			if len(reply) == 0 {
 				return
 			}
-			g.dns.hosts.recordResponse(clientKey, reply)
+			dns.hosts.recordResponse(clientKey, reply)
 			writeMu.Lock()
 			c.SetWriteDeadline(time.Now().Add(dnsTimeout))
 			var err error
@@ -386,7 +424,7 @@ func (f *dnsForwarder) answer(ctx context.Context, query []byte, isTCP bool, mtu
 	cached := false
 	var response []byte
 	var responseHeader dnsmessage.Header
-	if hit, hitHeader, stale, ok := f.cache.get(header, questions); ok {
+	if hit, hitHeader, stale, ok := f.cache.get(query, header, questions); ok {
 		f.cacheHits.Add(1)
 		cached = true
 		response, responseHeader, err = hit, hitHeader, nil
@@ -396,7 +434,15 @@ func (f *dnsForwarder) answer(ctx context.Context, query []byte, isTCP bool, mtu
 	} else {
 		response, responseHeader, err = f.resolve(ctx, query, isTCP, udpLimit, header, questions)
 	}
-	elapsedMs := time.Since(t0).Milliseconds()
+	elapsed := time.Since(t0)
+	elapsedMs := elapsed.Milliseconds()
+	if f.profiler != nil {
+		domain := ""
+		if len(questions) > 0 {
+			domain = strings.TrimSuffix(questions[0].Name.String(), ".")
+		}
+		f.profiler.recordDNSLookup(domain, cached, elapsed, err)
+	}
 	if err != nil {
 		f.errCount.Add(1)
 		f.recordQuery(questions, dnsmessage.RCodeServerFailure, false, elapsedMs)
@@ -526,14 +572,102 @@ func dnsQuestionEqual(a, b dnsmessage.Question) bool {
 	return a.Type == b.Type && a.Class == b.Class && strings.EqualFold(a.Name.String(), b.Name.String())
 }
 
+func newDoHClient(dial func(context.Context, string, string) (net.Conn, error), tlsConfig *tls.Config) (*http.Client, error) {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
+			defer cancel()
+			return dial(ctx, network, address)
+		},
+		TLSClientConfig:     tlsConfig,
+		ForceAttemptHTTP2:   true,
+		DisableCompression:  true,
+		TLSHandshakeTimeout: dnsTimeout,
+		IdleConnTimeout:     30 * time.Second,
+		MaxIdleConns:        1,
+		MaxIdleConnsPerHost: 1,
+	}
+	h2, err := http2.ConfigureTransports(transport)
+	if err != nil {
+		return nil, fmt.Errorf("DoH HTTP/2: %w", err)
+	}
+	h2.ReadIdleTimeout = dnsDoHReadIdle
+	h2.PingTimeout = dnsDoHPingTimeout
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
+}
+
+type dohResult struct {
+	lane     uint32
+	response []byte
+	err      error
+}
+
+// exchangeHTTPS sends on the lane that last answered first and hedges on the
+// other lane after dnsDoHHedgeDelay or an early failure. The first valid
+// reply wins; the loser is cancelled.
 func (f *dnsForwarder) exchangeHTTPS(ctx context.Context, query []byte) ([]byte, error) {
+	if f.doh[1] == nil {
+		return f.exchangeHTTPSOn(ctx, f.http, query)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan dohResult, len(f.doh))
+	primary := f.dohLane.Load() % uint32(len(f.doh))
+	send := func(lane uint32) {
+		go func() {
+			response, err := f.exchangeHTTPSOn(ctx, f.doh[lane], query)
+			results <- dohResult{lane, response, err}
+		}()
+	}
+	send(primary)
+	hedge := time.NewTimer(dnsDoHHedgeDelay)
+	defer hedge.Stop()
+	sent, failed := 1, 0
+	var lastErr error
+	for {
+		select {
+		case r := <-results:
+			if r.err == nil {
+				f.dohLane.Store(r.lane)
+				return r.response, nil
+			}
+			lastErr = r.err
+			failed++
+			if failed == sent {
+				if sent == len(f.doh) || ctx.Err() != nil {
+					return nil, lastErr
+				}
+				// Fail fast to the other connection instead of waiting out
+				// the hedge delay.
+				hedge.Stop()
+				send(1 - primary)
+				sent++
+			}
+		case <-hedge.C:
+			if sent < len(f.doh) {
+				send(1 - primary)
+				sent++
+			}
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			return nil, lastErr
+		}
+	}
+}
+
+func (f *dnsForwarder) exchangeHTTPSOn(ctx context.Context, client *http.Client, query []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.addr, bytes.NewReader(query))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", dnsMediaType)
 	req.Header.Set("Content-Type", dnsMediaType)
-	resp, err := f.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -806,6 +940,7 @@ func testDNSForwarder(ctx context.Context, f *dnsForwarder, domain string, name 
 	_ = p.SkipAllQuestions()
 	var addrs []string
 	var cnames []string
+answerLoop:
 	for {
 		ah, err := p.AnswerHeader()
 		if err != nil {
@@ -826,7 +961,7 @@ func testDNSForwarder(ctx context.Context, f *dnsForwarder, domain string, name 
 			}
 		default:
 			if p.SkipAnswer() != nil {
-				break
+				break answerLoop
 			}
 		}
 	}

@@ -37,6 +37,75 @@ func TestSynthesizeNAT64(t *testing.T) {
 	}
 }
 
+func TestCellularUnavailableResetsNAT64(t *testing.T) {
+	nat64Mu.Lock()
+	oldPrefix, oldDiscovered := nat64Prefix, nat64Discovered
+	gen := nat64Gen
+	nat64Prefix = [12]byte{0x20, 0x01, 0x0d, 0xb8}
+	nat64Discovered = true
+	nat64Mu.Unlock()
+	t.Cleanup(func() {
+		nat64Mu.Lock()
+		nat64Prefix, nat64Discovered = oldPrefix, oldDiscovered
+		nat64Mu.Unlock()
+	})
+
+	lpNetworkCellularUnavailable()
+
+	nat64Mu.RLock()
+	prefix, discovered, nextGen := nat64Prefix, nat64Discovered, nat64Gen
+	nat64Mu.RUnlock()
+	if prefix != wellKnownNAT64Prefix || discovered || nextGen != gen+1 {
+		t.Fatalf("NAT64 state = %s, discovered=%t, generation=%d; want well-known prefix, false, %d",
+			formatNAT64Prefix(prefix), discovered, nextGen, gen+1)
+	}
+}
+
+func TestNetworkFrameworkWriteDeadlineWithFullSendQueue(t *testing.T) {
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := dialNetworkFramework(ctx, "udp", peer.LocalAddr().String(), networkLoopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := conn.(*networkConn)
+
+	// Occupy every send slot without submitting native sends.
+	for range cap(c.sendSem) {
+		c.sendSem <- struct{}{}
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Write([]byte("blocked")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("blocked write = %d, %v; want 0, deadline exceeded", n, err)
+	}
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("resetting write deadline after timeout: %v", err)
+	}
+	for len(c.sendSem) > 0 {
+		<-c.sendSem
+	}
+
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("retry")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	n, _, err := peer.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "retry" {
+		t.Fatalf("received %q, %v; want retry", buf[:n], err)
+	}
+}
+
 func TestBoundICMPSocket(t *testing.T) {
 	if conn, err := listenBoundICMP(0); !errors.Is(err, syscall.ENETUNREACH) {
 		if conn != nil {
@@ -203,5 +272,161 @@ func TestCellularEgressDoesNotFallBackToLoopback(t *testing.T) {
 		t.Fatal("cellular dial opened a loopback connection")
 	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal(err)
+	}
+}
+
+func TestCellularUnavailableClosesICMPSockets(t *testing.T) {
+	sockets := []*fakeEchoSocket{newFakeEcho(), newFakeEcho(), newFakeEcho()}
+	conns := []net.PacketConn{
+		&cellularICMPConn{PacketConn: sockets[0]},
+		&cellularICMPv6NAT64Conn{PacketConn: sockets[1]},
+		&cellularICMPv6Conn{PacketConn: sockets[2]},
+	}
+	for _, conn := range conns {
+		if _, err := trackCellularICMP(conn, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+	}
+	lpNetworkCellularUnavailable()
+	for i, conn := range conns {
+		if _, tracked := cellularConnections.Load(conn); tracked {
+			t.Errorf("connection %T remained tracked", conn)
+		}
+		select {
+		case <-sockets[i].done:
+		default:
+			t.Errorf("connection %T remained open", conn)
+		}
+	}
+}
+
+func TestCellularBoundICMPv6Socket(t *testing.T) {
+	loopback, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Skipf("loopback interface unavailable: %v", err)
+	}
+	conn, err := listenBoundICMPv6(uint32(loopback.Index))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	request := []byte{128, 0, 0, 0, 0, 42, 0, 7, '6'}
+	if _, err := conn.WriteTo(request, &net.UDPAddr{IP: net.IPv6loopback}); err != nil {
+		t.Fatal(err)
+	}
+	var b [64]byte
+	for {
+		n, addr, err := conn.ReadFrom(b[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == len(request) && b[0] == 129 && b[1] == 0 && bytes.Equal(b[4:n], request[4:]) {
+			if !addr.(*net.UDPAddr).IP.Equal(net.IPv6loopback) {
+				t.Fatalf("unexpected ICMPv6 reply source %v", addr)
+			}
+			break
+		}
+	}
+}
+
+func TestBoundCellularUDPSockets(t *testing.T) {
+	if conn, err := listenBoundCellularUDP(context.Background(), "udp4", 0); !errors.Is(err, syscall.ENETUNREACH) {
+		if conn != nil {
+			conn.Close()
+		}
+		t.Fatalf("unbound UDP4 socket: %v", err)
+	}
+	loopback, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Skipf("loopback interface unavailable: %v", err)
+	}
+
+	t.Run("IPv4", func(t *testing.T) {
+		conn, err := listenBoundCellularUDP(context.Background(), "udp4", uint32(loopback.Index))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		raw, err := conn.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var idx int
+		var sockErr error
+		if err := raw.Control(func(fd uintptr) {
+			idx, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if sockErr != nil || idx != loopback.Index {
+			t.Fatalf("IP_BOUND_IF = %d, %v; want %d", idx, sockErr, loopback.Index)
+		}
+	})
+
+	t.Run("IPv6", func(t *testing.T) {
+		conn, err := listenBoundCellularUDP(context.Background(), "udp6", uint32(loopback.Index))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		raw, err := conn.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var idx int
+		var sockErr error
+		if err := raw.Control(func(fd uintptr) {
+			idx, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IPV6, 125 /* IPV6_BOUND_IF */)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if sockErr != nil || idx != loopback.Index {
+			t.Fatalf("IPV6_BOUND_IF = %d, %v; want %d", idx, sockErr, loopback.Index)
+		}
+	})
+}
+
+func TestCellularUnavailableClosesUDPPacketConns(t *testing.T) {
+	sockets := []*fakePacketConn{newFakePacketConn(), newFakePacketConn(), newFakePacketConn()}
+	conns := []net.PacketConn{
+		&cellularUDPPacketConn{PacketConn: sockets[0], ipv6: false},
+		&cellularUDPPacketConn{PacketConn: sockets[1], ipv6: true},
+		&cellularUDP6NAT64Conn{PacketConn: sockets[2]},
+	}
+	for _, conn := range conns {
+		if _, err := trackCellularPacketConn(conn, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+	}
+	lpNetworkCellularUnavailable()
+	for i, conn := range conns {
+		if _, tracked := cellularConnections.Load(conn); tracked {
+			t.Errorf("connection %T remained tracked", conn)
+		}
+		select {
+		case <-sockets[i].closedCh:
+		default:
+			t.Errorf("connection %T remained open", conn)
+		}
+	}
+}
+
+func TestExtractNAT64IPv4(t *testing.T) {
+	prefix := wellKnownNAT64Prefix
+	v6 := synthesizeNAT64WithPrefix(prefix, netip.MustParseAddr("198.51.100.42"))
+	got, ok := extractNAT64IPv4(v6, prefix)
+	if !ok || got != netip.MustParseAddr("198.51.100.42") {
+		t.Fatalf("extractNAT64IPv4(%s) = %s, %v; want 198.51.100.42, true", v6, got, ok)
+	}
+	if _, ok := extractNAT64IPv4(netip.MustParseAddr("2606:4700:4700::1111"), prefix); ok {
+		t.Fatal("extracted IPv4 from non-NAT64 IPv6 address")
+	}
+	if _, ok := extractNAT64IPv4(netip.MustParseAddr("::ffff:1.1.1.1"), prefix); ok {
+		t.Fatal("extracted IPv4 from IPv4-mapped IPv6 address")
 	}
 }

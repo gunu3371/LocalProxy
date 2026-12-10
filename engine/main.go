@@ -12,16 +12,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"golang.zx2c4.com/wireguard/device"
 	"io"
 	"net"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"golang.zx2c4.com/wireguard/device"
 )
 
 type Config struct {
@@ -33,35 +33,45 @@ type Config struct {
 	WireGuardPort   int
 	WireGuardMTU    int
 	DNSForwarding   DNSConfig
-	SOCKSPort       int
 	EnableWireGuard *bool
-	EnableSOCKS     *bool
+	DataCapBytes    uint64 `json:",omitempty"`
 	DebugMode       bool
 	DebugPort       int
+	// IngressQoS paces bulk TCP downloads using dial RTT as a congestion
+	// signal. Off by default: on the real internet, dial RTT differs per
+	// destination, so a far server looks like congestion and throttles
+	// healthy links. Useful only on bufferbloated links with uniform RTT.
+	IngressQoS bool `json:",omitempty"`
 }
 type service struct {
-	history        *trafficStore
-	peerIdentities map[string]string
-	dialer         net.Dialer
-	cellularOnly   bool
-	wg             *device.Device
-	tun            *gateway
-	listener       net.Listener
-	mu             sync.Mutex
-	connections    map[net.Conn]bool
-	closed         bool
-	kinds          map[net.Conn]string
-	disabledKinds  map[string]bool
-	session        string
-	flowMu         sync.Mutex
-	flows          map[uint64]FlowInfo
-	nextFlow       uint64
-	debug          *debugServer
-	debugVerbose   atomic.Bool
-	profiler       *latencyProfiler
-	workers        sync.WaitGroup
-	ctx            context.Context
-	cancel         context.CancelFunc
+	history         *trafficStore
+	peerIdentities  map[string]string
+	bypassQoSPeers  map[string]bool
+	configuredPeers map[string]PeerConfig
+	qos             *ingressQoS
+	bulkCancels     map[net.Conn]context.CancelFunc
+	dialer          net.Dialer
+	cellularOnly    bool
+	wg              *device.Device
+	tun             *gateway
+	mu              sync.Mutex
+	connections     map[net.Conn]bool
+	closed          bool
+	kinds           map[net.Conn]string
+	disabledKinds   map[string]bool
+	session         string
+	dataCapMu       sync.Mutex
+	dataCapBytes    atomic.Uint64
+	sessionBytes    atomic.Uint64
+	dataCapReached  atomic.Bool
+	flowMu          sync.Mutex
+	flows           map[uint64]FlowInfo
+	nextFlow        uint64
+	debug           *debugServer
+	debugVerbose    atomic.Bool
+	profiler        *latencyProfiler
+	ctx             context.Context
+	cancel          context.CancelFunc
 }
 
 var lifecycle sync.Mutex
@@ -84,7 +94,6 @@ func keyHex(s string) (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
-func (s *service) track(c net.Conn) bool { return s.trackKind(c, "") }
 func (s *service) trackKind(c net.Conn, kind string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -113,10 +122,7 @@ func (s *service) stop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.stopDebug()
-	s.stopSOCKS()
 	s.stopWireGuard()
-	s.workers.Wait()
 	if e := s.history.close(); e != nil {
 		logf("Traffic save: %v", e)
 	}
@@ -133,6 +139,10 @@ func start(cfg Config) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &service{connections: make(map[net.Conn]bool), history: history, ctx: ctx, cancel: cancel, cellularOnly: cfg.CellularOnly, profiler: newLatencyProfiler()}
+	if cfg.IngressQoS {
+		s.qos = &ingressQoS{}
+		logf("Ingress QoS: bulk download pacing enabled")
+	}
 	history.startSaving()
 	s.dialer.Timeout = 15 * time.Second
 	if cfg.CellularOnly {
@@ -147,8 +157,24 @@ func start(cfg Config) error {
 	current = s
 	return nil
 }
-func (s *service) relay(a, b net.Conn) { s.relayMetered(a, b, nil) }
+
+const relayHalfCloseTimeout = 30 * time.Second
+
+func (s *service) isBypassQoSPeer(clientIP string) bool {
+	if s == nil || clientIP == "" {
+		return false
+	}
+	s.mu.Lock()
+	bypass := s.bypassQoSPeers[clientIP]
+	s.mu.Unlock()
+	return bypass
+}
+
 func (s *service) relayMetered(a, b net.Conn, meter func(int64, int64)) {
+	s.relayMeteredForPeer("", a, b, meter)
+}
+
+func (s *service) relayMeteredForPeer(peer string, a, b net.Conn, meter func(int64, int64)) {
 	s.mu.Lock()
 	kind := s.kinds[a]
 	alive := s.connections[a]
@@ -162,118 +188,84 @@ func (s *service) relayMetered(a, b net.Conn, meter func(int64, int64)) {
 	}
 	defer s.untrack(b)
 	target := ""
-	if b.RemoteAddr() != nil {
-		target = b.RemoteAddr().String()
+	remoteAddr := b.RemoteAddr()
+	if remoteAddr != nil {
+		target = remoteAddr.String()
 	}
 	started := time.Now()
 	var firstDown atomic.Bool
-	done := make(chan struct{})
-	go func() {
-		copyStream(meterWriter{Writer: b, meter: meter, upload: true, profiler: s.profiler, target: target}, a)
-		if c, ok := b.(interface{ CloseWrite() error }); ok {
-			c.CloseWrite()
-		}
-		close(done)
-	}()
-	copyStream(meterWriter{Writer: a, meter: meter, upload: false, profiler: s.profiler, target: target, started: started, firstByte: &firstDown}, b)
-	if c, ok := a.(interface{ CloseWrite() error }); ok {
-		c.CloseWrite()
+	type copyResult struct {
+		written int64
+		err     error
 	}
-	a.SetDeadline(time.Now())
-	b.SetDeadline(time.Now())
-	<-done
-}
-func (s *service) dial(network, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(s.context(), 15*time.Second)
-	defer cancel()
-	return s.dialContext(ctx, network, address)
-}
+	results := make(chan copyResult, 2)
+	done := make(chan struct{}, 2)
+	copyDirection := func(dst net.Conn, src io.Reader, writer meterWriter) {
+		written, err := copyStream(writer, src)
+		if reader, ok := src.(*bulkReader); ok {
+			reader.close()
+		}
+		results <- copyResult{written, err}
+		if err == nil {
+			if c, ok := dst.(interface{ CloseWrite() error }); ok {
+				c.CloseWrite()
+			}
+		}
+		done <- struct{}{}
+	}
+	go copyDirection(b, a, meterWriter{Writer: b, meter: meter, upload: true, profiler: s.profiler, target: target})
+	down := meterWriter{Writer: a, meter: meter, profiler: s.profiler, target: target, started: started, firstByte: &firstDown}
+	var stopPacing chan struct{}
+	if s.shouldPaceDownload(remoteAddr) && !s.isBypassQoSPeer(peer) {
+		stopPacing = make(chan struct{})
+		go func() {
+			reader := &bulkReader{service: s, client: a, remote: b, stopped: stopPacing}
+			copyDirection(a, reader, down)
+		}()
+	} else {
+		go copyDirection(a, b, down)
+	}
 
+	canceled := s.context().Done()
+	var timeout <-chan time.Time
+	completed := 0
+wait:
+	for completed < 2 {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				break wait
+			}
+			if timeout == nil {
+				timer := time.NewTimer(relayHalfCloseTimeout)
+				defer timer.Stop()
+				timeout = timer.C
+			}
+		case <-done:
+			completed++
+		case <-timeout:
+			break wait
+		case <-canceled:
+			break wait
+		}
+	}
+	if completed < 2 {
+		if stopPacing != nil {
+			close(stopPacing)
+		}
+		now := time.Now()
+		a.SetDeadline(now)
+		b.SetDeadline(now)
+		for ; completed < 2; completed++ {
+			<-done
+		}
+	}
+}
 func (s *service) context() context.Context {
 	if s.ctx != nil {
 		return s.ctx
 	}
 	return context.Background()
-}
-func (s *service) socks(c net.Conn) {
-	defer s.untrack(c)
-	c.SetDeadline(time.Now().Add(15 * time.Second))
-	h := make([]byte, 2)
-	if _, e := io.ReadFull(c, h); e != nil || h[0] != 5 {
-		return
-	}
-	m := make([]byte, int(h[1]))
-	if _, e := io.ReadFull(c, m); e != nil {
-		return
-	}
-	ok := false
-	for _, v := range m {
-		if v == 0 {
-			ok = true
-		}
-	}
-	if !ok {
-		c.Write([]byte{5, 255})
-		return
-	}
-	c.Write([]byte{5, 0})
-	h = make([]byte, 4)
-	if _, e := io.ReadFull(c, h); e != nil || h[0] != 5 || h[2] != 0 {
-		return
-	}
-	if h[1] != 1 && h[1] != 3 {
-		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	var host string
-	switch h[3] {
-	case 1:
-		b := make([]byte, 4)
-		if _, e := io.ReadFull(c, b); e != nil {
-			return
-		}
-		host = net.IP(b).String()
-	case 4:
-		b := make([]byte, 16)
-		if _, e := io.ReadFull(c, b); e != nil {
-			return
-		}
-		host = net.IP(b).String()
-	case 3:
-		b := make([]byte, 1)
-		if _, e := io.ReadFull(c, b); e != nil {
-			return
-		}
-		d := make([]byte, int(b[0]))
-		if _, e := io.ReadFull(c, d); e != nil {
-			return
-		}
-		host = string(d)
-	default:
-		c.Write([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	p := make([]byte, 2)
-	if _, e := io.ReadFull(c, p); e != nil {
-		return
-	}
-	port := int(p[0])<<8 | int(p[1])
-	if h[1] == 3 {
-		s.udpAssociate(c, host, port)
-		return
-	}
-	address := net.JoinHostPort(host, strconv.Itoa(port))
-	out, e := s.dial("tcp", address)
-	// The handshake deadline may have elapsed while waiting for the outbound path.
-	c.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if e != nil {
-		c.Write([]byte{5, socksReply(e), 0, 1, 0, 0, 0, 0, 0, 0})
-		logf("SOCKS connect: %v", e)
-		return
-	}
-	c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	c.SetDeadline(time.Time{})
-	s.relay(c, out)
 }
 
 //export LPStart
@@ -354,30 +346,42 @@ func statusSnapshot(includeTraffic bool) map[string]any {
 	if current != nil && current.wg != nil {
 		ipc, _ = current.wg.IpcGet()
 	}
-	wg, socks, session := false, false, ""
+	wg, session := false, ""
 	flows := make([]FlowInfo, 0)
 	if current != nil {
 		wg = current.wg != nil
-		socks = current.listener != nil
 		session = current.session
 		flows = current.flowSnapshot()
 	}
-	status := map[string]any{"running": wg || socks, "wireguardRunning": wg, "socksRunning": socks, "session": session, "connections": flows, "logs": l, "wireguard": redact(ipc)}
+	status := map[string]any{
+		"running": wg, "wireguardRunning": wg, "session": session,
+		"connections": flows, "logs": l, "wireguard": redact(ipc),
+		"sessionBytes": uint64(0), "dataCapReached": false,
+	}
 	if current != nil {
 		status["cellularOnly"] = current.cellularOnly
+		status["dataCapReached"] = current.dataCapReached.Load()
+		status["sessionBytes"] = current.sessionBytes.Load()
+		if capBytes := current.dataCapBytes.Load(); capBytes > 0 {
+			status["dataCapBytes"] = capBytes
+		}
 	}
 	if current != nil && current.debug != nil {
 		status["debug"] = map[string]any{"port": current.debug.port, "token": current.debug.token}
 	}
-	if current != nil && current.tun != nil && current.tun.dns != nil && current.tun.dns.config.Mode != "" {
-		status["dns"] = current.tun.dns.stats()
+	var history *trafficStore
+	if current != nil {
+		history = current.history
+		if d := current.tun.currentDNS(); d != nil && d.config.Mode != "" {
+			status["dns"] = d.stats()
+		}
 	}
 	if includeTraffic {
-		traffic := make([]TrafficRecord, 0)
-		if current != nil {
-			traffic = current.history.snapshot()
-		}
+		traffic, version := history.snapshotWithVersion()
 		status["traffic"] = traffic
+		status["trafficVersion"] = version
+	} else {
+		status["trafficVersion"] = history.versionNum()
 	}
 	return status
 }
@@ -412,6 +416,65 @@ func LPTraffic(path *C.char) *C.char {
 	}
 	b, _ := json.Marshal(store.snapshot())
 	return C.CString(string(b))
+}
+
+//export LPClearTraffic
+func LPClearTraffic(path *C.char, clientKey *C.char) *C.char {
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+	store, err := trafficForPath(C.GoString(path))
+	if err == nil {
+		err = store.clear(C.GoString(clientKey))
+	}
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export LPPruneTraffic
+func LPPruneTraffic(path *C.char, keepKeysJSON *C.char) *C.char {
+	var keys []string
+	if err := json.Unmarshal([]byte(C.GoString(keepKeysJSON)), &keys); err != nil {
+		return C.CString(err.Error())
+	}
+	if keys == nil {
+		return C.CString("expected an array of client keys")
+	}
+	keep := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		keep[key] = true
+	}
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+	store, err := trafficForPath(C.GoString(path))
+	if err == nil {
+		err = store.prune(keep)
+	}
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export LPFlushDNS
+func LPFlushDNS() {
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+	if current != nil {
+		if d := current.tun.currentDNS(); d != nil {
+			d.flushCache()
+		}
+	}
+}
+
+//export LPSetMemoryLimit
+func LPSetMemoryLimit(bytes C.longlong) { setMemoryLimit(int64(bytes)) }
+
+func setMemoryLimit(bytes int64) {
+	if bytes > 0 {
+		debug.SetMemoryLimit(bytes)
+	}
 }
 
 //export LPTestDNS

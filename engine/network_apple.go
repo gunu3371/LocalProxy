@@ -35,7 +35,30 @@ const (
 )
 
 var cellularMonitor sync.Once
+var cellularMonitorReady = make(chan struct{})
+var cellularMonitorReadyOnce sync.Once
 var cellularConnections sync.Map
+
+//export lpNetworkCellularMonitorReady
+func lpNetworkCellularMonitorReady() {
+	cellularMonitorReadyOnce.Do(func() { close(cellularMonitorReady) })
+}
+
+func waitForCellularMonitor(ctx context.Context) {
+	cellularMonitor.Do(func() { C.lp_network_monitor_cellular() })
+	select {
+	case <-cellularMonitorReady:
+		return
+	default:
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-cellularMonitorReady:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
 
 type networkConn struct {
 	network, address string
@@ -121,10 +144,26 @@ func lpNetworkCellularNAT64Refresh(ifIndex C.uint32_t) {
 	gen := nat64Gen
 	nat64Mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		conn, err := dialNetworkFramework(ctx, "udp", "ipv4only.arpa:53", C.nw_interface_type_cellular)
-		if err != nil {
+		var conn net.Conn
+		for _, backoff := range []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond} {
+			if backoff > 0 {
+				time.Sleep(backoff)
+			}
+			nat64Mu.RLock()
+			current := nat64Gen == gen
+			nat64Mu.RUnlock()
+			if !current {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			var err error
+			conn, err = dialNetworkFramework(ctx, "udp", "ipv4only.arpa:53", C.nw_interface_type_cellular)
+			cancel()
+			if err == nil {
+				break
+			}
+		}
+		if conn == nil {
 			return
 		}
 		remote := conn.RemoteAddr()
@@ -166,9 +205,12 @@ func synthesizeNAT64WithPrefix(prefix [12]byte, ip4 netip.Addr) netip.Addr {
 }
 
 func dialCellular(ctx context.Context, network, address string) (net.Conn, error) {
-	cellularMonitor.Do(func() { C.lp_network_monitor_cellular() })
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
+		return nil, err
+	}
+	waitForCellularMonitor(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var cIdx C.uint32_t
@@ -176,18 +218,20 @@ func dialCellular(ctx context.Context, network, address string) (net.Conn, error
 	C.lp_network_cellular_caps(&cIdx, &cV4, &cV6)
 	cellIdx, hasV4, hasV6 := uint32(cIdx), bool(cV4), bool(cV6)
 
-	if ip, err := netip.ParseAddr(host); err == nil && cellIdx != 0 {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		address = net.JoinHostPort(ip.String(), port)
 		switch {
-		case ip.Is6() && hasV6:
+		case cellIdx != 0 && ip.Is6() && hasV6:
 			return dialBoundCellularBSD(ctx, network+"6", address, cellIdx)
-		case ip.Is4() && !hasV4 && hasV6:
+		case cellIdx != 0 && ip.Is4() && !hasV4 && hasV6:
 			// On IPv6-only cellular (464XLAT/NAT64) while Wi-Fi is connected,
 			// Network.framework fails IPv4 literals with path=unsatisfied.
 			// Binding a native IPv6 socket to the cellular interface via NAT64
 			// routes directly over cellular at full BSD socket speed.
 			nat64Addr := net.JoinHostPort(synthesizeNAT64(ip).String(), port)
 			return dialBoundCellularBSD(ctx, network+"6", nat64Addr, cellIdx)
-		case ip.Is4() && hasV4:
+		case cellIdx != 0 && ip.Is4() && hasV4:
 			return dialBoundCellularBSD(ctx, network+"4", address, cellIdx)
 		}
 	}
@@ -224,6 +268,8 @@ func dialBoundCellularBSD(ctx context.Context, network, address string, ifIndex 
 				} else {
 					sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, C.IP_BOUND_IF, int(ifIndex))
 				}
+				// Leave SO_RCVBUF unset: setting it disables iOS receive
+				// window auto-tuning and caps each flow at rcvbuf/RTT.
 			}); err != nil {
 				return err
 			}
@@ -236,7 +282,168 @@ func dialBoundCellularBSD(ctx context.Context, network, address string, ifIndex 
 	}
 	wrapped := &cellularBSDConn{Conn: conn}
 	cellularConnections.Store(wrapped, struct{}{})
+	if uint32(C.lp_network_cellular_interface_index()) != ifIndex {
+		wrapped.Close()
+		return nil, syscall.ENETDOWN
+	}
 	return wrapped, nil
+}
+
+func listenCellularUDP(ctx context.Context, ipv6 bool) (net.PacketConn, error) {
+	waitForCellularMonitor(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var cIdx C.uint32_t
+	var cV4, cV6 C.bool
+	C.lp_network_cellular_caps(&cIdx, &cV4, &cV6)
+	cellIdx, hasV4, hasV6 := uint32(cIdx), bool(cV4), bool(cV6)
+	if cellIdx == 0 {
+		return nil, fmt.Errorf("cellular UDP path unavailable: %w", syscall.ENETUNREACH)
+	}
+	if ipv6 {
+		if !hasV6 {
+			return nil, fmt.Errorf("cellular IPv6 UDP path unavailable: %w", syscall.ENETUNREACH)
+		}
+		conn, err := listenBoundCellularUDP(ctx, "udp6", cellIdx)
+		if err != nil {
+			return nil, err
+		}
+		return trackCellularPacketConn(&cellularUDPPacketConn{PacketConn: conn, interfaceIndex: cIdx, ipv6: true}, cIdx)
+	}
+	if !hasV4 && hasV6 {
+		conn, err := listenBoundCellularUDP(ctx, "udp6", cellIdx)
+		if err != nil {
+			return nil, err
+		}
+		return trackCellularPacketConn(&cellularUDP6NAT64Conn{PacketConn: conn, interfaceIndex: cIdx}, cIdx)
+	}
+	if !hasV4 {
+		return nil, fmt.Errorf("cellular IPv4 UDP path unavailable: %w", syscall.ENETUNREACH)
+	}
+	conn, err := listenBoundCellularUDP(ctx, "udp4", cellIdx)
+	if err != nil {
+		return nil, err
+	}
+	return trackCellularPacketConn(&cellularUDPPacketConn{PacketConn: conn, interfaceIndex: cIdx, ipv6: false}, cIdx)
+}
+
+func listenBoundCellularUDP(ctx context.Context, network string, ifIndex uint32) (net.PacketConn, error) {
+	if ifIndex == 0 {
+		return nil, syscall.ENETUNREACH
+	}
+	addr := "0.0.0.0:0"
+	if network == "udp6" {
+		addr = "[::]:0"
+	}
+	lc := net.ListenConfig{
+		Control: func(netName, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				if strings.HasSuffix(netName, "6") {
+					sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, 125 /* IPV6_BOUND_IF */, int(ifIndex))
+				} else {
+					sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, C.IP_BOUND_IF, int(ifIndex))
+				}
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.ListenPacket(ctx, network, addr)
+}
+
+func trackCellularPacketConn(conn net.PacketConn, index C.uint32_t) (net.PacketConn, error) {
+	cellularConnections.Store(conn, struct{}{})
+	if index != C.lp_network_cellular_interface_index() {
+		conn.Close()
+		return nil, syscall.ENETDOWN
+	}
+	return conn, nil
+}
+
+type cellularUDPPacketConn struct {
+	net.PacketConn
+	interfaceIndex C.uint32_t
+	ipv6           bool
+}
+
+func (c *cellularUDPPacketConn) Close() error {
+	cellularConnections.Delete(c)
+	return c.PacketConn.Close()
+}
+
+func (c *cellularUDPPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	var index C.uint32_t
+	var hasV4, hasV6 C.bool
+	C.lp_network_cellular_caps(&index, &hasV4, &hasV6)
+	if c.interfaceIndex != index || (c.ipv6 && !bool(hasV6)) || (!c.ipv6 && !bool(hasV4)) {
+		return 0, syscall.ENETDOWN
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+type cellularUDP6NAT64Conn struct {
+	net.PacketConn
+	interfaceIndex C.uint32_t
+}
+
+func (c *cellularUDP6NAT64Conn) Close() error {
+	cellularConnections.Delete(c)
+	return c.PacketConn.Close()
+}
+
+func (c *cellularUDP6NAT64Conn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	var index C.uint32_t
+	var hasV6 C.bool
+	C.lp_network_cellular_caps(&index, nil, &hasV6)
+	if c.interfaceIndex != index || !bool(hasV6) {
+		return 0, syscall.ENETDOWN
+	}
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok || ua == nil {
+		return 0, os.ErrInvalid
+	}
+	ip4, ok := netip.AddrFromSlice(ua.IP)
+	if !ok || !ip4.Unmap().Is4() {
+		return 0, os.ErrInvalid
+	}
+	dst6 := synthesizeNAT64(ip4.Unmap())
+	return c.PacketConn.WriteTo(b, &net.UDPAddr{IP: dst6.AsSlice(), Port: ua.Port})
+}
+
+func extractNAT64IPv4(src6 netip.Addr, prefix [12]byte) (netip.Addr, bool) {
+	if !src6.Is6() || src6.Is4In6() {
+		return netip.Addr{}, false
+	}
+	raw := src6.As16()
+	if [12]byte(raw[:12]) != prefix {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]}), true
+}
+
+func (c *cellularUDP6NAT64Conn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err != nil {
+			return 0, nil, err
+		}
+		ua, ok := addr.(*net.UDPAddr)
+		if !ok || ua == nil {
+			continue
+		}
+		src6, ok := netip.AddrFromSlice(ua.IP)
+		if !ok {
+			continue
+		}
+		ip4, ok := extractNAT64IPv4(src6, currentNAT64Prefix())
+		if !ok {
+			continue
+		}
+		return n, &net.UDPAddr{IP: ip4.AsSlice(), Port: ua.Port}, nil
+	}
 }
 
 func probeCellularEgress() map[string]any {
@@ -319,6 +526,7 @@ func cellularICMPOpener() func() (net.PacketConn, error) {
 }
 
 func listenCellularICMP() (net.PacketConn, error) {
+	waitForCellularMonitor(context.Background())
 	var index C.uint32_t
 	var hasV4, hasV6 C.bool
 	C.lp_network_cellular_caps(&index, &hasV4, &hasV6)
@@ -330,18 +538,72 @@ func listenCellularICMP() (net.PacketConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &cellularICMPv6NAT64Conn{PacketConn: conn, interfaceIndex: index}, nil
+		return trackCellularICMP(&cellularICMPv6NAT64Conn{PacketConn: conn, interfaceIndex: index}, index)
 	}
 	conn, err := listenBoundICMP(uint32(index))
 	if err != nil {
 		return nil, err
 	}
-	return &cellularICMPConn{PacketConn: conn, interfaceIndex: index}, nil
+	return trackCellularICMP(&cellularICMPConn{PacketConn: conn, interfaceIndex: index}, index)
+}
+
+func cellularICMPv6Opener() func() (net.PacketConn, error) {
+	cellularMonitor.Do(func() { C.lp_network_monitor_cellular() })
+	return listenCellularICMPv6
+}
+
+func listenCellularICMPv6() (net.PacketConn, error) {
+	waitForCellularMonitor(context.Background())
+	var index C.uint32_t
+	var hasV6 C.bool
+	C.lp_network_cellular_caps(&index, nil, &hasV6)
+	if index == 0 || !bool(hasV6) {
+		return nil, fmt.Errorf("cellular ICMPv6 path unavailable: %w", syscall.ENETUNREACH)
+	}
+	conn, err := listenBoundICMPv6(uint32(index))
+	if err != nil {
+		return nil, err
+	}
+	return trackCellularICMP(&cellularICMPv6Conn{PacketConn: conn, interfaceIndex: index}, index)
+}
+
+func trackCellularICMP(conn net.PacketConn, index C.uint32_t) (net.PacketConn, error) {
+	cellularConnections.Store(conn, struct{}{})
+	if index != C.lp_network_cellular_interface_index() {
+		conn.Close()
+		return nil, syscall.ENETDOWN
+	}
+	return conn, nil
+}
+
+type cellularICMPv6Conn struct {
+	net.PacketConn
+	interfaceIndex C.uint32_t
+}
+
+func (c *cellularICMPv6Conn) Close() error {
+	cellularConnections.Delete(c)
+	return c.PacketConn.Close()
+}
+
+func (c *cellularICMPv6Conn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	var index C.uint32_t
+	var hasV6 C.bool
+	C.lp_network_cellular_caps(&index, nil, &hasV6)
+	if c.interfaceIndex != index || !bool(hasV6) {
+		return 0, syscall.ENETDOWN
+	}
+	return c.PacketConn.WriteTo(b, addr)
 }
 
 type cellularICMPv6NAT64Conn struct {
 	net.PacketConn
 	interfaceIndex C.uint32_t
+}
+
+func (c *cellularICMPv6NAT64Conn) Close() error {
+	cellularConnections.Delete(c)
+	return c.PacketConn.Close()
 }
 
 func (c *cellularICMPv6NAT64Conn) WriteTo(b []byte, addr net.Addr) (int, error) {
@@ -437,6 +699,11 @@ type cellularICMPConn struct {
 	interfaceIndex C.uint32_t
 }
 
+func (c *cellularICMPConn) Close() error {
+	cellularConnections.Delete(c)
+	return c.PacketConn.Close()
+}
+
 func (c *cellularICMPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if c.interfaceIndex != C.lp_network_cellular_interface_index() {
 		return 0, syscall.ENETDOWN
@@ -495,8 +762,8 @@ func dialNetworkFramework(ctx context.Context, network, address string, required
 	}
 	conn := &networkConn{
 		network: network, address: address, udp: udp, conn: native,
-		cellular:  required == C.nw_interface_type_cellular,
-		ready:     make(chan struct{}), closed: make(chan struct{}),
+		cellular: required == C.nw_interface_type_cellular,
+		ready:    make(chan struct{}), closed: make(chan struct{}),
 		waiting:   make(chan struct{}),
 		receiveCh: make(chan networkRead, readPipelineDepth),
 		sendSem:   make(chan struct{}, writePipelineDepth),
@@ -585,6 +852,12 @@ func dialNetworkFramework(ctx context.Context, network, address string, required
 
 //export lpNetworkCellularUnavailable
 func lpNetworkCellularUnavailable() {
+	nat64Mu.Lock()
+	nat64Gen++
+	nat64Prefix = wellKnownNAT64Prefix
+	nat64Discovered = false
+	nat64Mu.Unlock()
+
 	cellularConnections.Range(func(key, _ any) bool {
 		switch conn := key.(type) {
 		case *networkConn:
@@ -592,6 +865,8 @@ func lpNetworkCellularUnavailable() {
 				logf("Cellular %s %s: %v", conn.network, conn.address, syscall.ENETDOWN)
 			}
 		case *cellularBSDConn:
+			conn.Close()
+		case net.PacketConn:
 			conn.Close()
 		}
 		return true
@@ -883,7 +1158,6 @@ func (c *networkConn) send(p []byte, final bool) error {
 	select {
 	case c.sendSem <- struct{}{}:
 	case <-expired:
-		c.closeWithError(os.ErrDeadlineExceeded)
 		return os.ErrDeadlineExceeded
 	case <-c.closed:
 		return c.closedError()

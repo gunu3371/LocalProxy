@@ -12,11 +12,11 @@ struct ServerConfiguration: Codable {
     var WireGuardPort = 51820
     var WireGuardMTU: Int? = nil
     var DNSForwarding: DNSForwardingConfiguration? = nil
-    var SOCKSPort = 9876
     var EnableWireGuard: Bool? = nil
-    var EnableSOCKS: Bool? = nil
+    var DataCapBytes: UInt64? = nil
     var DebugMode: Bool? = nil
     var DebugPort: Int? = nil
+    var IngressQoS: Bool? = nil
 }
 struct DNSForwardingConfiguration: Codable {
     var Mode: DNSForwardingMode
@@ -65,6 +65,8 @@ struct ServerPeer: Codable {
     var PublicKey: String
     var IPv4: String
     var IPv6: String
+    var PresharedKey: String? = nil
+    var BypassQoS: Bool? = nil
 }
 struct WireGuardClient: Codable, Identifiable {
     var id = UUID()
@@ -72,8 +74,31 @@ struct WireGuardClient: Codable, Identifiable {
     var keys: KeyPair
     var slot: Int
     var enabled = true
+    var presharedKey: String? = nil
+    var bypassQoS = false
     var ipv4: String { "10.77.0.\(slot)" }
     var ipv6: String { "fd77::" + String(slot, radix: 16) }
+
+    init(id: UUID = UUID(), name: String, keys: KeyPair, slot: Int, enabled: Bool = true, presharedKey: String? = nil, bypassQoS: Bool = false) {
+        self.id = id
+        self.name = name
+        self.keys = keys
+        self.slot = slot
+        self.enabled = enabled
+        self.presharedKey = presharedKey
+        self.bypassQoS = bypassQoS
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        keys = try c.decode(KeyPair.self, forKey: .keys)
+        slot = try c.decode(Int.self, forKey: .slot)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        presharedKey = try c.decodeIfPresent(String.self, forKey: .presharedKey)
+        bypassQoS = try c.decodeIfPresent(Bool.self, forKey: .bypassQoS) ?? false
+    }
 }
 struct ClientStore: Codable {
     var server: KeyPair
@@ -111,6 +136,35 @@ enum Engine {
         let path = try trafficPath()
         let raw = path.withCString { string(LPTraffic($0)) }
         return try JSONDecoder().decode([TrafficHistoryRecord].self, from: Data(raw.utf8))
+    }
+    static func clearTraffic(clientKey: String = "") throws {
+        let path = try trafficPath()
+        try checkHistoryResult(path.withCString { path in
+            clientKey.withCString { string(LPClearTraffic(path, $0)) }
+        })
+    }
+    static func pruneTraffic(keepKeys: [String]) throws {
+        let path = try trafficPath()
+        let keys = String(decoding: try JSONEncoder().encode(keepKeys), as: UTF8.self)
+        try checkHistoryResult(path.withCString { path in
+            keys.withCString { string(LPPruneTraffic(path, $0)) }
+        })
+    }
+    private static func checkHistoryResult(_ result: String) throws {
+        if !result.isEmpty {
+            throw NSError(domain: "LocalProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: result])
+        }
+    }
+    static func flushDNS() { LPFlushDNS() }
+    static func setMemoryLimit(bytes: Int64) { LPSetMemoryLimit(bytes) }
+    static func presharedKey() throws -> String {
+        var bytes = Data(count: 32)
+        let result = bytes.withUnsafeMutableBytes { buffer in
+            guard let address = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, buffer.count, address)
+        }
+        guard result == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(result)) }
+        return bytes.base64EncodedString()
     }
     static func status(includeHistory: Bool = false) -> String {
         string(includeHistory ? LPStatus() : LPLiveStatus())

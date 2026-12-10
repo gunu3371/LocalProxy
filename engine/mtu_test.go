@@ -23,8 +23,7 @@ func TestWireGuardMTU(t *testing.T) {
 func TestConfiguredWireGuardMTU(t *testing.T) {
 	private, _ := pair(t)
 	_, public := pair(t)
-	no := false
-	cfg := Config{PrivateKey: private, PeerPublicKey: public, WireGuardPort: freePort(t, "udp"), WireGuardMTU: 1420, EnableSOCKS: &no}
+	cfg := Config{PrivateKey: private, PeerPublicKey: public, WireGuardPort: freePort(t, "udp"), WireGuardMTU: 1420}
 	if err := start(cfg); err != nil {
 		t.Fatal(err)
 	}

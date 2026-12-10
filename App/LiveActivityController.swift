@@ -1,6 +1,7 @@
 import ActivityKit
 import Foundation
 import os
+import UIKit
 
 private let log = Logger(subsystem: "local.localproxy", category: "LiveActivity")
 
@@ -14,6 +15,18 @@ final class LiveActivityController {
     private var lastUpdate = Date.distantPast
     private var lastState: LocalProxyLiveState?
     private var pending: Task<Void, Never>?
+    /// The activity this process started or adopted.
+    private var currentID: String?
+    private var ending = Set<String>()
+    /// System-ended activities already asked to leave the Lock Screen.
+    private var dismissed = Set<String>()
+    /// `Activity.request` throws while the app is in the background; wait
+    /// before retrying instead of failing on every 2 s sample.
+    private var nextStartAttempt = Date.distantPast
+    /// iOS ends a Live Activity after 8 hours but leaves its last content on
+    /// the Lock Screen for up to 4 more, so a frozen copy sits next to the
+    /// replacement. Rotate before the cap while the app can start a new one.
+    private let rotateAfter: TimeInterval = 7.5 * 3600
 
     var isSupported: Bool {
         guard #available(iOS 16.2, *) else { return false }
@@ -34,7 +47,7 @@ final class LiveActivityController {
         }
         guard #available(iOS 16.2, *) else { return }
         guard enabled, running else {
-            if !Activity<LocalProxyActivityAttributes>.activities.isEmpty { endAll() }
+            if currentID != nil || !Activity<LocalProxyActivityAttributes>.activities.isEmpty { endAll() }
             return
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
@@ -42,17 +55,30 @@ final class LiveActivityController {
             return
         }
 
-        let activities = Activity<LocalProxyActivityAttributes>.activities
-        if let current = activities.first(where: { $0.activityState == .active || $0.activityState == .stale }) {
-            // A mode switch restarts the server; restart the activity so the
-            // static attributes stay accurate.
-            if current.attributes.mode != mode {
-                endAll()
-                start(mode: mode, state: state)
-                return
-            }
+        // Ending is asynchronous, so an activity being torn down can still
+        // report .active. Track the one this process owns by id and end every
+        // other live activity; otherwise a restart or relaunch shows two.
+        let all = Activity<LocalProxyActivityAttributes>.activities
+        dismissEnded(all)
+        let live = all.filter {
+            ($0.activityState == .active || $0.activityState == .stale) && !ending.contains($0.id)
+        }
+        var current = live.first { $0.id == currentID }
+        if current == nil, currentID == nil, let adopt = live.first(where: { $0.attributes.mode == mode }) {
+            current = adopt
+            currentID = adopt.id
+        }
+        for activity in live where activity.id != current?.id { end(activity) }
+        let foreground = UIApplication.shared.applicationState == .active
+        if let current, current.attributes.mode == mode,
+           !(foreground && Date().timeIntervalSince(current.attributes.startedAt) >= rotateAfter) {
             update(current, state: state)
         } else {
+            // A mode switch restarts the server; restart the activity so the
+            // static attributes stay accurate. Near the 8-hour cap, replace it
+            // while in the foreground (starting is refused in the background).
+            guard Date() >= nextStartAttempt else { return }
+            if let current { end(current) }
             start(mode: mode, state: state)
         }
     }
@@ -62,20 +88,48 @@ final class LiveActivityController {
         pending?.cancel(); pending = nil
         lastState = nil
         lastUpdate = .distantPast
-        for activity in Activity<LocalProxyActivityAttributes>.activities {
+        currentID = nil
+        nextStartAttempt = .distantPast
+        for activity in Activity<LocalProxyActivityAttributes>.activities { end(activity) }
+    }
+
+    /// Remove activities the system ended (8-hour limit) from the Lock Screen
+    /// so they do not linger beside the live one with frozen numbers.
+    @available(iOS 16.2, *)
+    private func dismissEnded(_ activities: [Activity<LocalProxyActivityAttributes>]) {
+        for activity in activities where activity.activityState == .ended && !dismissed.contains(activity.id) {
+            dismissed.insert(activity.id)
+            if activity.id == currentID { currentID = nil }
+            log.notice("Dismissing ended Live Activity \(activity.id, privacy: .public)")
             Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    @available(iOS 16.2, *)
+    private func end(_ activity: Activity<LocalProxyActivityAttributes>) {
+        if activity.id == currentID { currentID = nil }
+        guard ending.insert(activity.id).inserted else { return }
+        Task { @MainActor in
+            await activity.end(nil, dismissalPolicy: .immediate)
+            ending.remove(activity.id)
         }
     }
 
     @available(iOS 16.2, *)
     private func start(mode: Int, state: LocalProxyLiveState) {
         let attributes = LocalProxyActivityAttributes(startedAt: Date(), mode: mode)
+        // Set the backoff before the request: a sync that re-enters while
+        // the request is in flight must not issue a second one.
+        nextStartAttempt = Date().addingTimeInterval(30)
         do {
             let activity = try Activity.request(attributes: attributes, content: content(state), pushType: nil)
             log.notice("Live Activity started: \(activity.id, privacy: .public)")
+            currentID = activity.id
             lastState = state
             lastUpdate = Date()
+            nextStartAttempt = .distantPast
         } catch {
+            nextStartAttempt = Date().addingTimeInterval(30)
             log.error("Live Activity start failed: \(String(describing: error), privacy: .public)")
         }
     }
@@ -104,7 +158,7 @@ final class LiveActivityController {
     }
 
     private static func sameStructure(_ a: LocalProxyLiveState, _ b: LocalProxyLiveState) -> Bool {
-        a.wireGuard == b.wireGuard && a.socks == b.socks && a.activePeers == b.activePeers &&
+        a.wireGuard == b.wireGuard && a.activePeers == b.activePeers &&
             a.totalPeers == b.totalPeers && a.cellularOnly == b.cellularOnly && a.cellularAvailable == b.cellularAvailable
     }
 }

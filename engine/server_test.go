@@ -55,8 +55,8 @@ func TestGatewayEndToEnd(t *testing.T) {
 func testGatewayEndToEnd(t *testing.T, mtu int) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
-	wgport, socksport := freePort(t, "udp"), freePort(t, "tcp")
-	if e := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, WireGuardMTU: mtu, SOCKSPort: socksport}); e != nil {
+	wgport := freePort(t, "udp")
+	if e := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, WireGuardMTU: mtu}); e != nil {
 		t.Fatal(e)
 	}
 	defer func() { current.stop(); current = nil }()
@@ -77,33 +77,6 @@ func testGatewayEndToEnd(t *testing.T, mtu int) {
 	route.Close()
 	targetAddress := net.JoinHostPort(host, fmt.Sprint(target.Listener.Addr().(*net.TCPAddr).Port))
 	defer target.Close()
-	t.Run("SOCKS fragmented greeting and HTTP", func(t *testing.T) {
-		c, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksport), time.Second)
-		if e != nil {
-			t.Fatal(e)
-		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		for _, b := range []byte{5, 1, 0} {
-			c.Write([]byte{b})
-		}
-		reply := make([]byte, 2)
-		if _, e = io.ReadFull(c, reply); e != nil || reply[1] != 0 {
-			t.Fatalf("greeting: %v %v", reply, e)
-		}
-		addr := target.Listener.Addr().(*net.TCPAddr)
-		p := addr.Port
-		c.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, byte(p >> 8), byte(p)})
-		reply = make([]byte, 10)
-		if _, e = io.ReadFull(c, reply); e != nil || reply[1] != 0 {
-			t.Fatalf("connect: %v %v", reply, e)
-		}
-		fmt.Fprint(c, "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
-		b, e := io.ReadAll(c)
-		if e != nil || !strings.Contains(string(b), payload) {
-			t.Fatalf("HTTP: %q %v", b, e)
-		}
-	})
 	tun, ns, e := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd77::2")}, nil, mtu)
 	if e != nil {
 		t.Fatal(e)

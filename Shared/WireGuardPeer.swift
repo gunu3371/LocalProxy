@@ -104,6 +104,20 @@ struct TrafficHistoryRecord: Codable, Identifiable, Equatable, Sendable {
     static func fromStatus(_ data: Data) -> [TrafficHistoryRecord] {
         (try? JSONDecoder().decode(Envelope.self, from: data).traffic) ?? []
     }
+    static func csv(_ records: [Self]) -> String {
+        func quoted(_ value: String) -> String {
+            let formulaPrefixes = "+-=@\t\r\n"
+            let escaped = value.first.map { formulaPrefixes.contains($0) } == true ? "'" + value : value
+            return "\"" + escaped.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        let header = "client_key,host,uploaded_bytes,downloaded_bytes,first_seen_unix,last_seen_unix"
+        let rows = records.map { record in
+            [quoted(record.clientKey), quoted(record.host), String(record.uploaded), String(record.downloaded),
+             String(record.firstSeen), String(record.lastSeen)].joined(separator: ",")
+        }
+        return ([header] + rows).joined(separator: "\r\n") + "\r\n"
+    }
+
     static func merged(_ records: [TrafficHistoryRecord]) -> [TrafficHistoryRecord] {
         var grouped: [String: TrafficHistoryRecord] = [:]
         for r in records {

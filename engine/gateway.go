@@ -9,7 +9,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -27,14 +26,23 @@ import (
 const tunQueueCapacity = 1024
 
 const (
+	gatewayTCPForwarderSlots = 512
+	gatewayTCPDialSlots      = 384
+)
+
+const (
 	// Accepted tunnel TCP endpoints probe silent clients (sleeping laptops,
 	// removed peers) so their relays and outbound sockets are reclaimed.
 	gatewayKeepaliveIdle     = 60 * time.Second
 	gatewayKeepaliveInterval = 30 * time.Second
 	gatewayKeepaliveCount    = 4
-	// The forwarder never reuses 4-tuples quickly; a shorter TIME_WAIT frees
-	// closed endpoint state sooner than gVisor's 60 s default.
-	gatewayTimeWait = 15 * time.Second
+	// Clients do reuse source ports quickly (random ephemeral ports at tens of
+	// new connections per second). gVisor only lets a new SYN take over a
+	// TIME_WAIT 4-tuple when a listening endpoint exists, and the forwarder
+	// has none, so such a SYN is ignored until TIME_WAIT ends and the client
+	// stalls in SYN retries. Keep TIME_WAIT just long enough to absorb a
+	// retransmitted FIN on the Wi-Fi hop; the next SYN retry then succeeds.
+	gatewayTimeWait = 1 * time.Second
 	// Upper bound on concurrent tunnel UDP flows (each owns an outbound
 	// socket, two goroutines and relay buffers).
 	gatewayUDPFlowLimit = 1024
@@ -46,8 +54,10 @@ const (
 
 type gateway struct {
 	echo     *echoRelay
+	udp      *udpNAT
+	dnsMu    sync.RWMutex
 	dns      *dnsForwarder
-	ep       *channel.Endpoint
+	ep       *fairEndpoint
 	stack    *stack.Stack
 	profiler *latencyProfiler
 	events   chan tun.Event
@@ -67,8 +77,10 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	dns.profiler = s.profiler
 	ctx, cancel := context.WithCancel(context.Background())
-	g := &gateway{dns: dns, ep: channel.New(tunQueueCapacity, uint32(mtu), ""), profiler: s.profiler, events: make(chan tun.Event, 1), ctx: ctx, cancel: cancel, done: ctx.Done(), mtu: mtu}
+	g := &gateway{dns: dns, ep: newFairEndpoint(tunQueueCapacity, uint32(mtu)), profiler: s.profiler, events: make(chan tun.Event, 1), ctx: ctx, cancel: cancel, done: ctx.Done(), mtu: mtu}
+	g.ep.profiler = s.profiler
 	g.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolCUBIC, udp.NewProtocol}})
 	maxRTO := tcpip.TCPMaxRTOOption(30 * time.Second)
 	if e := g.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); e != nil {
@@ -97,23 +109,40 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 	g.stack.SetPromiscuousMode(1, true)
 	g.stack.SetSpoofing(1, true)
 	g.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
-	tf := tcp.NewForwarder(g.stack, 0, 512, func(r *tcp.ForwarderRequest) {
+	dialSem := make(chan struct{}, gatewayTCPDialSlots)
+	var lastDialLimitLog atomic.Int64
+	tf := tcp.NewForwarder(g.stack, 0, gatewayTCPForwarderSlots, func(r *tcp.ForwarderRequest) {
 		if !g.run(func() {
 			id := r.ID()
-			if g.dns.intercepts(id.LocalPort) {
+			if d := g.currentDNS(); d != nil && d.intercepts(id.LocalPort) {
 				if c := acceptGatewayTCP(r); c != nil && s.trackKind(c, "wireguard") {
 					defer s.untrack(c)
 					g.serveDNS(s, c, id, "TCP")
 				}
 				return
 			}
-			remote, e := s.dialContext(g.ctx, "tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			select {
+			case dialSem <- struct{}{}:
+			default:
+				r.Complete(true)
+				g.profiler.observeTCPDialLimitDrop()
+				now := time.Now().Unix()
+				if last := lastDialLimitLog.Load(); now-last >= 5 && lastDialLimitLog.CompareAndSwap(last, now) {
+					logf("WireGuard TCP: outbound dial limit reached (%d)", gatewayTCPDialSlots)
+				}
+				return
+			}
+			ctx, cancel := context.WithTimeout(g.ctx, 15*time.Second)
+			remote, e := s.dialContext(ctx, "tcp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
+			cancel()
 			if e != nil {
 				r.Complete(true)
+				<-dialSem
 				logf("TCP: %v", e)
 				return
 			}
 			c := acceptGatewayTCP(r)
+			<-dialSem
 			if c == nil {
 				remote.Close()
 				return
@@ -137,17 +166,23 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 			defer endFlow()
 			meter, release := s.meterHost(peer, meterHost)
 			defer release()
-			s.relayMetered(c, remote, meter)
+			s.relayMeteredForPeer(peer, c, remote, meter)
 		}) {
 			r.Complete(true)
 		}
 	})
 	g.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tf.HandlePacket)
+	var lastUDPFlowLimitLog atomic.Int64
 	uf := udp.NewForwarder(g.stack, func(r *udp.ForwarderRequest) {
 		id := r.ID()
 		if g.udpFlows.Add(1) > gatewayUDPFlowLimit {
 			// Drop the datagram without creating an endpoint; the client retries.
 			g.udpFlows.Add(-1)
+			g.profiler.observeUDPFlowDrop()
+			now := time.Now().Unix()
+			if last := lastUDPFlowLimitLog.Load(); now-last >= 5 && lastUDPFlowLimitLog.CompareAndSwap(last, now) {
+				logf("WireGuard UDP: flow limit reached (%d)", gatewayUDPFlowLimit)
+			}
 			return
 		}
 		var wq waiter.Queue
@@ -164,7 +199,7 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 		if !g.run(func() {
 			defer g.udpFlows.Add(-1)
 			defer s.untrack(c)
-			if g.dns.intercepts(id.LocalPort) {
+			if d := g.currentDNS(); d != nil && d.intercepts(id.LocalPort) {
 				g.serveDNS(s, c, id, "UDP")
 				return
 			}
@@ -190,36 +225,9 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 			flowDest, meterHost := g.resolveDestination(s, peer, ip, target)
 			endFlow := s.beginFlow(peer, flowDest, "UDP")
 			defer endFlow()
-			done := make(chan struct{})
 			meter, release := s.meterHost(peer, meterHost)
 			defer release()
-			idle := gatewayUDPIdleTimeout(id.LocalPort)
-			copyPackets := func(dst, src net.Conn, upload bool) {
-				pooled := udpBuffers.Get().(*[]byte)
-				defer udpBuffers.Put(pooled)
-				b := *pooled
-				for {
-					src.SetReadDeadline(time.Now().Add(idle))
-					n, e := src.Read(b)
-					if e != nil {
-						return
-					}
-					written, writeErr := dst.Write(b[:n])
-					if upload {
-						meter(int64(written), 0)
-					} else {
-						meter(0, int64(written))
-					}
-					if writeErr != nil {
-						return
-					}
-				}
-			}
-			go func() { copyPackets(remote, c, true); close(done) }()
-			copyPackets(c, remote, false)
-			c.Close()
-			remote.Close()
-			<-done
+			relayGatewayUDP(c, remote, gatewayUDPIdleTimeout(id.LocalPort), meter)
 		}) {
 			g.udpFlows.Add(-1)
 			s.untrack(c)
@@ -227,17 +235,94 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 	})
 	g.stack.SetTransportProtocolHandler(udp.ProtocolNumber, uf.HandlePacket)
 	g.echo = newEchoRelay(s, g.emitEcho)
+	g.udp = newUDPNAT(s, g, mtu)
 	g.events <- tun.EventUp
 	return g, nil
 }
 
+func (g *gateway) currentDNS() *dnsForwarder {
+	if g == nil {
+		return nil
+	}
+	g.dnsMu.RLock()
+	d := g.dns
+	g.dnsMu.RUnlock()
+	return d
+}
+
+func (g *gateway) setDNS(next *dnsForwarder) {
+	g.dnsMu.Lock()
+	previous := g.dns
+	g.dns = next
+	g.dnsMu.Unlock()
+	if previous != next {
+		previous.close()
+	}
+}
+
 func (g *gateway) resolveDestination(s *service, peer, ip, target string) (flowDest, meterHost string) {
-	if g.dns != nil && g.dns.hosts != nil {
-		if domain := g.dns.hosts.lookup(s.peerIdentity(peer), ip); domain != "" {
+	if d := g.currentDNS(); d != nil && d.hosts != nil {
+		if domain := d.hosts.lookup(s.peerIdentity(peer), ip); domain != "" {
 			return domain + " (" + target + ")", domain
 		}
 	}
 	return target, ip
+}
+
+func relayGatewayUDP(c, remote net.Conn, idle time.Duration, meter func(int64, int64)) {
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	closeBoth := sync.OnceFunc(func() {
+		c.Close()
+		remote.Close()
+	})
+	copyPackets := func(dst, src net.Conn, upload bool) {
+		defer closeBoth()
+		pooled := udpBuffers.Get().(*[]byte)
+		defer udpBuffers.Put(pooled)
+		b := *pooled
+		for {
+			last := time.Unix(0, lastActivity.Load())
+			if err := src.SetReadDeadline(last.Add(idle)); err != nil {
+				return
+			}
+			n, err := src.Read(b)
+			if err != nil {
+				var timeout net.Error
+				if errors.As(err, &timeout) && timeout.Timeout() &&
+					time.Since(time.Unix(0, lastActivity.Load())) < idle {
+					continue
+				}
+				return
+			}
+			now := time.Now()
+			activity := now.UnixNano()
+			for previous := lastActivity.Load(); activity > previous; previous = lastActivity.Load() {
+				if lastActivity.CompareAndSwap(previous, activity) {
+					break
+				}
+			}
+			if err := dst.SetWriteDeadline(now.Add(idle)); err != nil {
+				return
+			}
+			written, err := dst.Write(b[:n])
+			if upload {
+				meter(int64(written), 0)
+			} else {
+				meter(0, int64(written))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		copyPackets(remote, c, true)
+	}()
+	copyPackets(c, remote, false)
+	<-done
 }
 
 func gatewayUDPIdleTimeout(port uint16) time.Duration {
@@ -307,6 +392,7 @@ func (g *gateway) Read(b [][]byte, sizes []int, offset int) (int, error) {
 	sizes[0] = n
 	if g.profiler != nil {
 		g.profiler.recordTunRead(time.Since(t0))
+		g.profiler.observeTunTx(1, int64(n))
 	}
 	return 1, nil
 }
@@ -334,12 +420,18 @@ func (g *gateway) Write(bs [][]byte, offset int) (int, error) {
 	if g.profiler != nil {
 		t0 = time.Now()
 	}
+	var rxPkts, rxBytes int64
 	for _, b := range bs {
 		b = b[offset:]
 		if len(b) == 0 {
 			continue
 		}
+		rxPkts++
+		rxBytes += int64(len(b))
 		if g.echo != nil && g.echo.handle(b) {
+			continue
+		}
+		if g.udp != nil && g.udp.handle(b) {
 			continue
 		}
 		var proto tcpip.NetworkProtocolNumber
@@ -357,6 +449,7 @@ func (g *gateway) Write(bs [][]byte, offset int) (int, error) {
 	}
 	if g.profiler != nil {
 		g.profiler.recordTunWrite(time.Since(t0))
+		g.profiler.observeTunRx(rxPkts, rxBytes)
 	}
 	return len(bs), nil
 }
@@ -370,12 +463,13 @@ func (g *gateway) Close() error {
 		if g.echo != nil {
 			g.echo.close()
 		}
+		if g.udp != nil {
+			g.udp.close()
+		}
 		g.stack.Close()
 		g.ep.Close()
 		g.workers.Wait()
-		if g.dns != nil {
-			g.dns.close()
-		}
+		g.setDNS(nil)
 		// Wait also removes NICs and releases their routes and endpoint state.
 		g.stack.Wait()
 		close(g.events)

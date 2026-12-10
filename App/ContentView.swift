@@ -1,19 +1,14 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var model: ServerModel
     @State private var selection = 0
-    #if DEBUG
-    private let showsLegacySOCKS5: Bool
-    #endif
-
     init() {
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
-        let showsLegacySOCKS5 = args.contains("--show-socks")
-        self.showsLegacySOCKS5 = showsLegacySOCKS5
-        _selection = State(initialValue: showsLegacySOCKS5 ? 3 : args.contains("--show-wireguard") ? 1 : 0)
+        _selection = State(initialValue: args.contains("--show-wireguard") ? 1 : 0)
         #endif
     }
     var body: some View {
@@ -24,12 +19,6 @@ struct ContentView: View {
                 .tabItem { Label("WireGuard", systemImage: "shield.lefthalf.filled") }.tag(1)
             NavigationStack { DNSStatusView() }
                 .tabItem { Label("DNS", systemImage: "globe") }.tag(2)
-            #if DEBUG
-            if showsLegacySOCKS5 {
-                NavigationStack { SOCKS5View() }
-                    .tabItem { Label("SOCKS5 (레거시)", systemImage: "network") }.tag(3)
-            }
-            #endif
         }
         .alert("확인이 필요합니다", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
             Button("확인") { model.message = nil }
@@ -44,7 +33,6 @@ struct ServerOverviewView: View {
             Section {
                 Label(model.busy ? "상태 변경 중…" : model.running ? "서버 실행 중" : "서버 중지됨", systemImage: model.running ? "network" : "pause.circle")
                     .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                WireGuardSwitch()
                 Button(action: model.toggle) {
                     Text(model.running ? "서버 중지" : "서버 시작").frame(maxWidth: .infinity, minHeight: 44)
                 }.buttonStyle(.borderedProminent).disabled(model.busy)
@@ -57,8 +45,10 @@ struct ServerOverviewView: View {
                 if model.cellularOnly {
                     LabeledContent("셀룰러 경로", value: model.cellularPathStatus)
                 }
+                Toggle("다운로드 지연 완화 · 실험", isOn: $model.ingressQoS)
+                    .disabled(model.running || model.busy)
             } footer: {
-                Text(model.running || model.busy ? "출구를 변경하려면 서버를 중지하세요." : model.cellularOnly ? "외부 TCP·UDP 연결과 WireGuard IPv4 ping에 셀룰러를 사용합니다. 셀룰러를 사용할 수 없으면 요청이 실패하며, 공유기 내부 목적지에 접근하지 못할 수 있습니다." : "iOS가 외부 연결에 사용할 네트워크를 선택합니다.")
+                Text((model.running || model.busy ? "출구와 지연 완화를 변경하려면 서버를 중지하세요." : model.cellularOnly ? "외부 TCP·UDP 연결과 WireGuard IPv4 ping에 셀룰러를 사용합니다. 셀룰러를 사용할 수 없으면 요청이 실패하며, 공유기 내부 목적지에 접근하지 못할 수 있습니다." : "iOS가 외부 연결에 사용할 네트워크를 선택합니다.") + " 지연 완화는 대용량 다운로드 속도를 낮춰 혼잡한 회선의 응답성을 높입니다. 속도가 느리면 끄세요.")
             }
             Section("실행 방식") {
                 Picker("백그라운드", selection: $model.mode) {
@@ -79,6 +69,8 @@ struct ServerOverviewView: View {
                      ? "서버 실행 중 잠금 화면과 Dynamic Island에 WireGuard 연결 수, 속도, 출구 상태를 표시합니다. 앱이 실행 중일 때만 갱신되며, 갱신이 1분 넘게 멈추면 오래된 정보로 표시됩니다. iOS 정책상 최대 8시간 후 종료됩니다."
                      : "설정 → LocalProxy에서 실시간 현황을 허용하면 사용할 수 있습니다(iOS 16.2 이상).")
             }
+            ServerProtectionSection()
+            TrafficHistoryActions()
             ResourceUsageSection(store: model.resourceMetrics)
             Section("네트워크 주소") {
                 if model.addresses.isEmpty { Text("연결 주소 없음 · 핫스팟 또는 USB 연결을 확인하세요.").foregroundStyle(.secondary) }
@@ -108,60 +100,99 @@ struct ServerOverviewView: View {
     }
 }
 
-struct SOCKS5View: View {
+private struct ServerProtectionSection: View {
     @EnvironmentObject var model: ServerModel
-    @State private var selectedInterface = "auto"
-    private var address: String {
-        if selectedInterface == "auto" { return model.exportInterfaces.first?.address ?? "" }
-        return model.exportInterfaces.first { $0.id == selectedInterface }?.address ?? ""
-    }
-    private var url: String { "socks5://\(address):9876" }
+    @State private var limit = ""
+    @State private var megabytesPerUnit = 1
+
     var body: some View {
-        Form {
-            Section {
-                Label(model.socksRunning ? "프록시 실행 중" : "프록시 중지됨", systemImage: "network").font(.headline)
-                Toggle("SOCKS5", isOn: Binding(get: { model.socksRunning }, set: { model.setProtocol("socks", enabled: $0) })).disabled(model.busy)
-                LabeledContent("TCP 포트", value: "9876")
-                LabeledContent("UDP 릴레이", value: "요청마다 동적 포트")
-                LabeledContent("인증", value: "없음")
-            } footer: { Text("SOCKS5를 꺼도 WireGuard 연결은 유지됩니다. 신뢰하는 기기만 연결하세요.") }
-            Section("클라이언트 연결") {
-                Picker("접속 인터페이스", selection: $selectedInterface) {
-                    Text("자동 · bridge 우선").tag("auto")
-                    ForEach(model.exportInterfaces) { Text($0.id).tag($0.id) }
-                    if selectedInterface != "auto", !model.exportInterfaces.contains(where: { $0.id == selectedInterface }) {
-                        Text("선택한 인터페이스 없음").tag(selectedInterface)
-                    }
-                }
-                if address.isEmpty {
-                    Text("접속 주소 없음 · 핫스팟 또는 USB 연결을 확인하세요.").foregroundStyle(.secondary)
-                } else {
-                    LabeledContent("서버 주소", value: address).textSelection(.enabled)
-                    Text(url).font(.body.monospaced()).textSelection(.enabled)
-                    ShareLink("프록시 주소 공유", item: url)
-                }
+        Section {
+            LabeledContent("세션 데이터 한도", value: model.dataCapMB == 0 ? "무제한" : "\(model.dataCapMB) MB")
+            TextField("데이터 한도", text: $limit).keyboardType(.numberPad)
+            Picker("데이터 한도 단위", selection: $megabytesPerUnit) {
+                Text("MB").tag(1)
+                Text("GB").tag(1_000)
             }
-            Section("지원 기능") {
-                LabeledContent("TCP", value: "CONNECT")
-                LabeledContent("UDP", value: "UDP ASSOCIATE")
-                Text("IPv4·IPv6·도메인 목적지를 지원합니다. UDP 사용 시 클라이언트도 UDP ASSOCIATE를 지원하고 TCP 제어 연결을 유지해야 합니다.")
-                Text("UDP는 실제 Wi-Fi 또는 USB 테더링의 IP 연결이 필요합니다. TCP 포트 포워딩만으로는 사용할 수 없습니다.").foregroundStyle(.secondary)
+            Button("데이터 한도 저장") { model.saveDataCap(limit, megabytesPerUnit: megabytesPerUnit) }
+                .disabled(model.busy)
+            Picker("저배터리 자동 중지", selection: $model.batteryStopPercent) {
+                Text("끄기").tag(0)
+                ForEach([20, 15, 10], id: \.self) { Text("\($0)%").tag($0) }
             }
-            if !address.isEmpty {
-                Section("Mac 연결 테스트") {
-                    Text("curl --socks5-hostname \(address):9876 https://example.com")
-                        .font(.footnote.monospaced()).textSelection(.enabled)
-                }
-            }
+            Toggle("상태 알림", isOn: Binding(get: { model.notificationsEnabled }, set: model.setNotificationsEnabled))
+        } header: { Text("자동 중지 및 알림") } footer: {
+            Text("데이터 한도는 현재 서버 세션의 WireGuard 송수신량에 적용됩니다. 0은 무제한입니다. 저배터리 자동 중지는 앱이 상태를 확인할 수 있을 때 동작합니다.")
         }
-        .navigationTitle("SOCKS5 (레거시)")
-        .onAppear { model.refresh() }
-        .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refresh) }
+        .onAppear {
+            megabytesPerUnit = model.dataCapMB > 0 && model.dataCapMB.isMultiple(of: 1_000) ? 1_000 : 1
+            limit = String(model.dataCapMB / megabytesPerUnit)
+        }
+    }
+}
+
+private struct TrafficHistoryActions: View {
+    @EnvironmentObject var model: ServerModel
+    var clientKey: String? = nil
+    @State private var confirming = false
+    @State private var pruning = false
+    @State private var exporting = false
+    @State private var exportType: UTType = .json
+    @State private var document: ConfigurationDocument?
+    private var records: [TrafficHistoryRecord] {
+        guard let clientKey else { return model.trafficHistory }
+        return model.trafficHistory.filter { $0.clientKey == clientKey }
+    }
+
+    var body: some View {
+        Section("트래픽 기록 관리") {
+            Menu("트래픽 기록 내보내기", systemImage: "square.and.arrow.up") {
+                Button("CSV") { export(.commaSeparatedText) }
+                Button("JSON") { export(.json) }
+            }
+            .disabled(records.isEmpty)
+            if clientKey == nil {
+                Button("삭제된 클라이언트 기록 정리", role: .destructive) { pruning = true; confirming = true }
+                    .disabled(model.busy)
+            }
+            Button(clientKey == nil ? "전체 트래픽 기록 삭제" : "클라이언트 트래픽 기록 삭제", role: .destructive) {
+                pruning = false
+                confirming = true
+            }.disabled(model.busy)
+        }
+        .confirmationDialog(pruning ? "삭제된 클라이언트의 기록을 정리할까요?" : "트래픽 기록을 삭제할까요?",
+                            isPresented: $confirming, titleVisibility: .visible) {
+            Button("삭제", role: .destructive) {
+                if pruning { model.pruneTraffic() }
+                else { model.clearTraffic(clientKey: clientKey ?? "") }
+            }
+        } message: {
+            Text("중지된 Network Extension의 기록에는 다음 연결 때 적용됩니다.")
+        }
+        .fileExporter(isPresented: $exporting, document: document, contentType: exportType,
+                      defaultFilename: "LocalProxy-traffic") { result in
+            if case .failure(let error) = result { model.message = error.localizedDescription }
+        }
+    }
+
+    private func export(_ type: UTType) {
+        do {
+            let text: String
+            if type == .json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                text = String(decoding: try encoder.encode(records), as: UTF8.self)
+            } else {
+                text = TrafficHistoryRecord.csv(records)
+            }
+            exportType = type
+            document = ConfigurationDocument(text: text)
+            exporting = true
+        } catch { model.message = error.localizedDescription }
     }
 }
 
 struct ConfigurationDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.data] }
+    static var readableContentTypes: [UTType] { [.data, .commaSeparatedText, .json] }
     var text: String
     init(text: String) { self.text = text }
     init(configuration: ReadConfiguration) throws { text = String(decoding: configuration.file.regularFileContents ?? Data(), as: UTF8.self) }
@@ -173,30 +204,43 @@ struct WireGuardClientsView: View {
     @EnvironmentObject var model: ServerModel
     @State private var adding = false
     @State private var name = ""
+    @State private var port = ""
+    @State private var clientDNS = ""
     var body: some View {
         List {
-            Section { WireGuardSwitch() }
             Section {
                 Picker("MTU", selection: $model.wireGuardMTU) {
                     Text("1280 · 기본값").tag(1280)
                     Text("1380").tag(1380)
                     Text("1420").tag(1420)
                 }.disabled(model.running || model.busy)
+                TextField("WireGuard 포트", text: $port).keyboardType(.numberPad)
+                    .disabled(model.running || model.busy)
+                if port != String(model.wireGuardPort) {
+                    Button("포트 저장") { if model.saveWireGuardPort(port) { port = String(model.wireGuardPort) } }
+                        .disabled(model.running || model.busy)
+                }
+                TextField("클라이언트 DNS", text: $clientDNS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                if clientDNS != model.clientDNS {
+                    Button("클라이언트 DNS 저장") { if model.saveClientDNS(clientDNS) { clientDNS = model.clientDNS } }
+                }
+                Toggle("LAN 우회", isOn: $model.excludeLANFromTunnel)
                 Picker("Keepalive", selection: $model.persistentKeepalive) {
                     Text("25초 · 기본값").tag(25)
                     Text("끄기 · 배터리 절약").tag(0)
                 }
             } header: { Text("터널 설정") } footer: {
-                Text("MTU는 서버를 중지한 뒤 변경하세요. 변경 후 클라이언트 설정을 다시 가져와야 합니다. 큰 값을 사용할 때 연결이 불안정하면 1280으로 되돌리세요. Keepalive는 내보내는 설정에만 적용되며, 같은 공유기·USB에서는 꺼도 되고 iPhone 무선이 덜 깨어납니다. 끄면 클라이언트가 보낼 트래픽이 없을 때 핸드셰이크 표시가 늦게 갱신됩니다.")
+                Text("포트와 MTU는 서버를 중지한 뒤 변경하세요. LAN 우회를 켜면 클라이언트가 로컬 공유기와 기기에 직접 접속할 수 있습니다. 적용하려면 클라이언트 설정을 다시 가져오세요.")
             }
             Section {
                 if model.clients.isEmpty { Text("등록된 클라이언트가 없습니다. + 버튼으로 추가하세요.").foregroundStyle(.secondary) }
                 ForEach(model.clients) { client in
                     NavigationLink { WireGuardClientDetailView(clientID: client.id) } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(client.name, systemImage: "laptopcomputer").font(.headline)
+                            Label(client.name, systemImage: client.bypassQoS ? "wifi.router" : "laptopcomputer").font(.headline)
                             let total = model.trafficTotals(for: client)
-                            Text("\(client.ipv4) · \(client.enabled ? "사용" : "사용 안 함")").font(.subheadline).foregroundStyle(.secondary)
+                            Text("\(client.ipv4) · \(client.enabled ? "사용" : "사용 안 함")\(client.bypassQoS ? " · 라우터(분배 끔)" : "")").font(.subheadline).foregroundStyle(.secondary)
                             Text("총 " + trafficBytes(total.uploaded + total.downloaded) + " · ↑ " + trafficBytes(total.uploaded) + " · ↓ " + trafficBytes(total.downloaded))
                                 .font(.caption).foregroundStyle(.secondary)
                             PeerSpeedText(store: model.wireGuardMetrics, clientID: client.id)
@@ -204,12 +248,12 @@ struct WireGuardClientsView: View {
                     }
                 }
             } header: { Text("클라이언트 \(model.clients.count)개") } footer: {
-                Text("각 클라이언트는 고유 키와 터널 주소를 사용합니다. 추가·삭제·사용 설정 변경은 서버를 중지한 뒤 가능합니다.")
+                Text("실행 중에 클라이언트를 변경하면 즉시 적용됩니다. 다른 클라이언트의 연결은 유지됩니다.")
             }
-            Section { Button("클라이언트 추가", systemImage: "plus") { name = ""; adding = true }.disabled(model.running || model.busy || model.clients.count >= 253) }
+            Section { Button("클라이언트 추가", systemImage: "plus") { name = ""; adding = true }.disabled(model.busy || model.clients.count >= 253) }
         }
         .navigationTitle("WireGuard")
-        .toolbar { Button("클라이언트 추가", systemImage: "plus") { name = ""; adding = true }.disabled(model.running || model.busy || model.clients.count >= 253) }
+        .toolbar { Button("클라이언트 추가", systemImage: "plus") { name = ""; adding = true }.disabled(model.busy || model.clients.count >= 253) }
         .sheet(isPresented: $adding) {
             NavigationStack {
                 Form {
@@ -218,11 +262,15 @@ struct WireGuardClientsView: View {
                 }.navigationTitle("클라이언트 추가").navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("취소") { adding = false } }
-                        ToolbarItem(placement: .confirmationAction) { Button("추가") { let count = model.clients.count; model.addClient(name: name); if model.clients.count > count { adding = false } }.disabled(model.running || model.busy) }
+                        ToolbarItem(placement: .confirmationAction) { Button("추가") { let count = model.clients.count; model.addClient(name: name); if model.clients.count > count { adding = false } }.disabled(model.busy) }
                     }
             }
         }
-        .onAppear { model.refresh() }
+        .onAppear {
+            port = String(model.wireGuardPort)
+            clientDNS = model.clientDNS
+            model.refresh()
+        }
     }
 }
 
@@ -234,6 +282,8 @@ struct WireGuardClientDetailView: View {
     @State private var editedName = ""
     @State private var deleting = false
     @State private var showingQR = false
+    @State private var copied = false
+    private var configuration: String { model.clientConfig(for: clientID) }
     private var client: WireGuardClient? { model.clients.first { $0.id == clientID } }
     var body: some View {
         Form {
@@ -251,36 +301,66 @@ struct WireGuardClientDetailView: View {
                 Text("공개키").foregroundStyle(.secondary)
                 Text(client?.keys.public ?? "키를 불러올 수 없습니다.").font(.footnote.monospaced()).textSelection(.enabled)
             } header: { Text("등록 정보") }
-            Section("관리") {
-                TextField("클라이언트 이름", text: $editedName).disabled(model.running || model.busy)
-                Button("이름 저장") { model.editClient(id: clientID, name: editedName) }.disabled(model.running || model.busy)
-                Toggle("사용", isOn: Binding(get: { client?.enabled ?? false }, set: { model.editClient(id: clientID, enabled: $0) })).disabled(model.running || model.busy)
-                Button("클라이언트 삭제", role: .destructive) { deleting = true }.disabled(model.running || model.busy)
-            }
-            Section("클라이언트 설정") {
-                ExportInterfacePicker()
-                Button("QR 코드로 클라이언트 추가", systemImage: "qrcode") {
-                    model.selectedClientID = clientID
-                    model.updateClientConfig()
-                    showingQR = true
-                }.disabled(model.exportEndpoint.isEmpty)
-                NavigationLink("설정 보기") {
-                    ScrollView { Text(model.clientConfig).font(.body.monospaced()).textSelection(.enabled).padding() }
-                        .navigationTitle("WireGuard 설정").navigationBarTitleDisplayMode(.inline)
-                }.disabled(model.exportEndpoint.isEmpty)
-                Button(".conf 내보내기 · 개인키 포함") { model.updateClientConfig(); exporting = true }.disabled(model.exportEndpoint.isEmpty)
-                if model.exportEndpoint.isEmpty { Text("사용 가능한 인터페이스를 선택하거나 주소를 직접 입력하세요.").foregroundStyle(.secondary) }
+            if client != nil {
+                Section {
+                    TextField("클라이언트 이름", text: $editedName)
+                    Button("이름 저장") { model.editClient(id: clientID, name: editedName) }
+                    Toggle("사용", isOn: Binding(get: { client?.enabled ?? false }, set: { model.editClient(id: clientID, enabled: $0) }))
+                    Toggle("사전 공유 키 (PSK)", isOn: Binding(get: { client?.presharedKey != nil }, set: {
+                        model.editClient(id: clientID, pskEnabled: $0)
+                    }))
+                    Toggle("QoS·큐 분배 끄기 (라우터용)", isOn: Binding(get: { client?.bypassQoS ?? false }, set: {
+                        model.editClient(id: clientID, bypassQoS: $0)
+                    }))
+                    Button("클라이언트 삭제", role: .destructive) { deleting = true }
+                } header: { Text("관리") } footer: {
+                    Text("이 클라이언트의 변경 사항은 즉시 적용됩니다. 라우터용 옵션을 켜면 이 피어는 큐 분배와 다운로드 페이싱을 건너뜁니다. PSK를 변경하면 클라이언트 설정을 다시 가져오세요.")
+                }
+                .disabled(model.busy)
+                Section {
+                    ExportInterfacePicker()
+                    if configuration.isEmpty {
+                        Text("사용 가능한 인터페이스를 선택하거나 주소를 직접 입력하세요.").foregroundStyle(.secondary)
+                    } else {
+                        Button("QR 코드로 클라이언트 추가", systemImage: "qrcode") { showingQR = true }
+                        NavigationLink("설정 보기") {
+                            ScrollView { Text(configuration).font(.body.monospaced()).textSelection(.enabled).padding() }
+                                .navigationTitle("WireGuard 설정").navigationBarTitleDisplayMode(.inline)
+                        }
+                        Button(copied ? "복사됨" : "설정 복사", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                            UIPasteboard.general.string = configuration
+                            copied = true
+                        }
+                        ShareLink("설정 공유", item: configuration)
+                        Button(".conf 내보내기") { exporting = true }
+                    }
+                } header: { Text("클라이언트 설정") } footer: {
+                    Text("설정에 개인키가 포함됩니다. 신뢰하는 기기에만 공유하세요.")
+                }
             }
         }
         .sheet(isPresented: $showingQR) { WireGuardQRCodeView(clientID: clientID) }
         .navigationTitle(client?.name ?? "클라이언트")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.selectedClientID = clientID; editedName = client?.name ?? ""; model.refreshHistory() }
+        .onAppear {
+            model.selectedClientID = clientID
+            model.updateClientConfig()
+            editedName = client?.name ?? ""
+            model.refreshHistory()
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            do { try await Task.sleep(nanoseconds: 1_500_000_000); copied = false }
+            catch { }
+        }
+        .onChange(of: model.busy) { busy in
+            if !busy && client == nil { dismiss() }
+        }
         .confirmationDialog("이 클라이언트를 삭제할까요?", isPresented: $deleting, titleVisibility: .visible) {
-            Button("삭제", role: .destructive) { model.editClient(id: clientID, remove: true); if !model.clients.contains(where: { $0.id == clientID }) { dismiss() } }
-        } message: { Text("다음 서버 시작부터 기존 설정 파일로 접속할 수 없습니다.") }
+            Button("삭제", role: .destructive) { model.editClient(id: clientID, remove: true); if !model.busy && client == nil { dismiss() } }
+        } message: { Text("클라이언트의 접속 권한을 즉시 제거합니다. 누적 기록은 서버 탭에서 정리할 수 있습니다.") }
         .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refreshHistory) }
-        .fileExporter(isPresented: $exporting, document: ConfigurationDocument(text: model.clientConfig), contentType: .data, defaultFilename: "LocalProxy-\(client?.slot ?? 0).conf") { result in
+        .fileExporter(isPresented: $exporting, document: client.map { _ in ConfigurationDocument(text: configuration) }, contentType: .data, defaultFilename: "LocalProxy-\(client?.slot ?? 0).conf") { result in
             if case .failure(let error) = result { model.message = error.localizedDescription }
         }
     }
@@ -313,7 +393,8 @@ struct WireGuardQRCodeView: View {
     @EnvironmentObject var model: ServerModel
     @Environment(\.dismiss) private var dismiss
     let clientID: UUID
-    @State private var image: CGImage?
+    @State private var qr: (configuration: String, image: CGImage)?
+    private var configuration: String { model.clientConfig(for: clientID) }
     private var client: WireGuardClient? { model.clients.first { $0.id == clientID } }
     var body: some View {
         NavigationStack {
@@ -321,8 +402,8 @@ struct WireGuardQRCodeView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Text(client?.name ?? "클라이언트").font(.title2.weight(.semibold))
                     Text("다른 기기의 WireGuard 앱에서 + → QR 코드로 생성을 선택하고 스캔하세요.")
-                    if let image, client != nil, !model.exportEndpoint.isEmpty {
-                        Image(decorative: image, scale: 1)
+                    if let qr, qr.configuration == configuration {
+                        Image(decorative: qr.image, scale: 1)
                             .interpolation(.none).resizable().scaledToFit()
                             .padding(20).background(.white)
                             .frame(maxWidth: 360).frame(maxWidth: .infinity)
@@ -330,7 +411,7 @@ struct WireGuardQRCodeView: View {
                     } else {
                         Label(model.exportEndpoint.isEmpty ? "접속 주소가 없습니다. 인터페이스를 확인하세요." : "QR을 생성할 수 없습니다. .conf 파일 내보내기를 이용하세요.", systemImage: "exclamationmark.triangle")
                     }
-                    if let client, !client.enabled { Text("사용 안 함 상태입니다. 접속하려면 서버를 중지하고 이 클라이언트를 활성화하세요.").foregroundStyle(.secondary) }
+                    if let client, !client.enabled { Text("사용 안 함 상태입니다. 접속하려면 이 클라이언트를 활성화하세요.").foregroundStyle(.secondary) }
                     Label("QR에는 클라이언트 개인키가 포함됩니다. 신뢰하는 기기에서만 스캔하고 공개적으로 공유하지 마세요.", systemImage: "key")
                         .font(.footnote).foregroundStyle(.secondary)
                     ExportInterfacePicker()
@@ -342,20 +423,18 @@ struct WireGuardQRCodeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("완료") { dismiss() } }
             .onAppear { model.selectedClientID = clientID; model.updateClientConfig() }
-            .task(id: model.clientConfig) { image = client == nil ? nil : WireGuardQR.image(configuration: model.clientConfig) }
+            .task(id: configuration) {
+                if !configuration.isEmpty, let image = WireGuardQR.image(configuration: configuration) {
+                    qr = (configuration, image)
+                } else {
+                    qr = nil
+                }
+            }
         }
     }
 }
 
 private func trafficBytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .binary) }
-private struct WireGuardSwitch: View {
-    @EnvironmentObject var model: ServerModel
-
-    var body: some View {
-        Toggle("WireGuard", isOn: Binding(get: { model.wireGuardRunning }, set: { model.setProtocol("wireguard", enabled: $0) })).disabled(model.busy)
-    }
-}
-
 private func trafficSpeed(_ value: Double) -> String {
     let safe = value.isFinite ? min(max(0, value), 9e15) : 0
     return trafficBytes(Int64(safe)) + "/s"
@@ -379,6 +458,7 @@ struct ClientTrafficHistoryView: View {
                     LabeledContent("업로드", value: trafficBytes(totals.uploaded))
                     LabeledContent("다운로드", value: trafficBytes(totals.downloaded))
                 }
+                TrafficHistoryActions(clientKey: client.keys.public)
                 ClientRealtimeSpeedSection(store: model.wireGuardMetrics, clientID: client.id)
                 Section {
                     if records.isEmpty { Text(search.isEmpty ? "아직 기록된 트래픽이 없습니다." : "검색 결과가 없습니다.").foregroundStyle(.secondary) }
@@ -405,7 +485,7 @@ struct ClientTrafficHistoryView: View {
                         }
                     }
                 } header: { Text("접속 호스트별 · 사용량순") } footer: {
-                    Text("실제 중계한 TCP·UDP 데이터만 집계합니다. 누적 값은 실시간(약 2초 간격)으로 갱신합니다. 터널 암호화 헤더·재전송량은 제외하므로 WireGuard 세션 바이트와 다를 수 있습니다. DNS 전달을 켜면 조회된 도메인으로 표시되며, 그 외 연결은 목적지 IP로 표시됩니다. 기록은 약 5초마다 저장되며 강제 종료 시 마지막 저장 이후 값은 유실될 수 있습니다.")
+                    Text("실제 중계한 TCP·UDP 데이터만 집계합니다. 누적 값은 변경이 있으면 실행 중 최대 5초에 한 번 갱신합니다. 터널 암호화 헤더·재전송량은 제외하므로 WireGuard 세션 바이트와 다를 수 있습니다. DNS 전달을 켜면 조회된 도메인으로 표시되며, 그 외 연결은 목적지 IP로 표시됩니다. 기록은 약 5초마다 저장되며 강제 종료 시 마지막 저장 이후 값은 유실될 수 있습니다.")
                 }
                 ClientActiveConnectionsSection(store: model.wireGuardMetrics, ipv4: client.ipv4, ipv6: client.ipv6)
             } else { Text("클라이언트를 찾을 수 없습니다.") }
@@ -420,29 +500,62 @@ struct ClientTrafficHistoryView: View {
 
 struct DNSStatusView: View {
     @EnvironmentObject var model: ServerModel
+    @State private var endpoint = ""
+
+    private let presets: [(name: String, httpsHost: String, tlsHost: String, address: String)] = [
+        ("Cloudflare", "cloudflare-dns.com", "one.one.one.one", "1.1.1.1"),
+        ("Google", "dns.google", "dns.google", "8.8.8.8"),
+        ("Quad9", "dns.quad9.net", "dns.quad9.net", "9.9.9.9"),
+        ("AdGuard", "dns.adguard-dns.com", "dns.adguard-dns.com", "94.140.14.14")
+    ]
+
+    private func applyPreset(_ preset: (name: String, httpsHost: String, tlsHost: String, address: String)) {
+        let mode = model.dnsForwardingMode
+        switch mode {
+        case .doh: endpoint = "https://\(preset.httpsHost)/dns-query"
+        case .dot: endpoint = preset.tlsHost
+        case .plain: endpoint = preset.address
+        case .off: return
+        }
+        model.saveDNS(mode: mode, endpoint: endpoint)
+    }
 
     var body: some View {
         Form {
             DNSLiveStatusSection(store: model.dnsMetrics, mode: model.dnsForwardingMode)
             DNSRecentQueriesSection(store: model.dnsMetrics)
+            Section {
+                NavigationLink("전체 쿼리 로그 보기") { DNSQueryLogView(store: model.dnsMetrics) }
+                Button("DNS 캐시 비우기", systemImage: "trash", action: model.flushDNS)
+                    .disabled(!model.wireGuardRunning || model.dnsForwardingMode == .off || model.busy)
+            }
 
             Section {
-                Picker("전달 방식", selection: $model.dnsForwardingMode) {
+                Picker("전달 방식", selection: Binding(get: { model.dnsForwardingMode }, set: { model.saveDNS(mode: $0) })) {
                     ForEach(DNSForwardingMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
-                }.disabled(model.wireGuardRunning || model.busy)
+                }.disabled(model.busy)
                 if model.dnsForwardingMode != .off {
-                    TextField(model.dnsForwardingMode == .doh ? "DoH URL" : "DNS 서버 주소", text: $model.dnsEndpoint, axis: .vertical)
+                    TextField(model.dnsForwardingMode == .doh ? "DoH URL" : "DNS 서버 주소", text: $endpoint, axis: .vertical)
                         .lineLimit(1...3)
                         .textContentType(.URL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .disabled(model.wireGuardRunning || model.busy)
+                        .disabled(model.busy)
+                    if endpoint != model.dnsEndpoint {
+                        Button("DNS 서버 저장") { model.saveDNS(mode: model.dnsForwardingMode, endpoint: endpoint) }
+                            .disabled(model.busy)
+                    }
+                    Menu("DNS 프리셋") {
+                        ForEach(presets.indices, id: \.self) { index in
+                            Button(presets[index].name) { applyPreset(presets[index]) }
+                        }
+                    }.disabled(model.busy)
                 }
             } header: { Text("DNS 전달 설정") } footer: {
-                Text("WireGuard를 중지한 뒤 변경하세요. 설정을 켜면 터널로 들어온 평문 DNS(UDP/TCP 53)를 지정한 서버로 전달·캐시하며, 트래픽 뷰에 조회된 도메인을 표시합니다.")
+                Text("전달 방식과 서버 주소를 변경하면 실행 중인 WireGuard에 즉시 적용됩니다. 터널로 들어온 평문 DNS 질의를 선택한 서버로 전달합니다.")
             }
 
             if model.dnsForwardingMode != .off {
@@ -497,7 +610,9 @@ struct DNSStatusView: View {
             }
         }
         .navigationTitle("DNS")
-        .onAppear { model.refresh() }
+        .onAppear { endpoint = model.dnsEndpoint; model.refresh() }
+        .onChange(of: model.dnsForwardingMode) { _ in endpoint = model.dnsEndpoint }
+        .onChange(of: model.dnsEndpoint) { endpoint = $0 }
         .toolbar { Button("새로고침", systemImage: "arrow.clockwise", action: model.refresh) }
     }
 }
@@ -510,7 +625,7 @@ private struct ResourceUsageSection: View {
             LabeledContent("메모리 · RSS", value: store.memoryText)
             LabeledContent("측정 대상", value: store.usageSource)
         } header: { Text("리소스 사용량") } footer: {
-            Text("실시간(0.5초 간격)으로 갱신합니다. CPU는 코어 1개를 100%로 계산해 여러 코어 사용 시 100%를 넘을 수 있습니다. 메모리는 해당 프로세스의 상주 메모리이며 iPhone 전체 사용량이 아닙니다.")
+            Text("앱이 화면에 있고 서버가 실행 중일 때 1초 간격으로 갱신합니다. CPU는 코어 1개를 100%로 계산해 여러 코어 사용 시 100%를 넘을 수 있습니다. 메모리는 해당 프로세스의 상주 메모리이며 iPhone 전체 사용량이 아닙니다.")
         }
     }
 }
@@ -565,7 +680,7 @@ private struct ClientRealtimeSpeedSection: View {
     let clientID: UUID
     var body: some View {
         let peer = store.peerStatuses[clientID] ?? WireGuardPeerSnapshot()
-        Section("실시간 · 0.5초 평균") {
+        Section("실시간 평균 속도") {
             LabeledContent("업로드", value: trafficSpeed(peer.receivedSpeed))
             LabeledContent("다운로드", value: trafficSpeed(peer.sentSpeed))
         }
@@ -634,54 +749,55 @@ private struct DNSLiveStatusSection: View {
 
 private struct DNSRecentQueriesSection: View {
     @ObservedObject var store: DNSMetricsStore
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f
-    }()
+
     var body: some View {
-        Section {
+        Section("실시간 쿼리 · 최근 5개") {
             let queries = store.status?.recentQueries ?? []
             if queries.isEmpty {
-                Text(store.status == nil ? "DNS 전달이 활성화되면 최근 질의가 여기에 표시됩니다." : "아직 수신된 DNS 질의가 없습니다.")
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(queries) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(item.domain)
-                                .font(.body.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Text(Self.timeFormatter.string(from: Date(timeIntervalSince1970: Double(item.timestamp))))
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 8) {
-                            Text(item.type)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            Text(item.rcode)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(item.rcode == "NOERROR" ? Color.secondary : Color.red)
-                            Spacer()
-                            if item.cached {
-                                Text("캐시 · \(item.latencyMs)ms")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.blue)
-                            } else {
-                                Text("업스트림 · \(item.latencyMs)ms")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
+                Text("아직 수신된 DNS 질의가 없습니다.").foregroundStyle(.secondary)
             }
-        } header: { Text("실시간 쿼리 · 최근 5개") } footer: {
-            Text("실시간(0.5초 간격)으로 자동 갱신됩니다.")
+            ForEach(queries.prefix(5)) { DNSQueryRow(item: $0) }
         }
+    }
+}
+
+private struct DNSQueryLogView: View {
+    @ObservedObject var store: DNSMetricsStore
+    @State private var search = ""
+    @State private var errorsOnly = false
+
+    var body: some View {
+        List {
+            Section { Toggle("오류만 보기", isOn: $errorsOnly) }
+            Section("최근 100개 쿼리") {
+                let queries = (store.status?.recentQueries ?? []).prefix(100).filter {
+                    (search.isEmpty || $0.domain.localizedCaseInsensitiveContains(search))
+                        && (!errorsOnly || $0.rcode != "NOERROR")
+                }
+                if queries.isEmpty {
+                    Text("조건에 맞는 DNS 질의가 없습니다.").foregroundStyle(.secondary)
+                }
+                ForEach(queries) { DNSQueryRow(item: $0) }
+            }
+        }
+        .navigationTitle("DNS 쿼리 로그")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, prompt: "도메인 검색")
+    }
+}
+
+private struct DNSQueryRow: View {
+    let item: ServerModel.DNSQueryLogItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(item.domain).font(.body.monospaced())
+            Text("\(item.type) · \(item.rcode) · \(item.cached ? "캐시" : "업스트림") · \(item.latencyMs)ms")
+                .font(.caption.monospaced())
+                .foregroundStyle(item.rcode == "NOERROR" ? Color.secondary : Color.red)
+            Text(Date(timeIntervalSince1970: Double(item.timestamp)), style: .time)
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }

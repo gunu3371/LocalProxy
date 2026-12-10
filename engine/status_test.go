@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"reflect"
 	"sync"
 	"testing"
@@ -31,9 +30,6 @@ func decodeStatus(t *testing.T, includeTraffic bool) map[string]json.RawMessage 
 	return result
 }
 
-// Only the listener's presence is inspected; no network socket is needed.
-type statusTestListener struct{ net.Listener }
-
 func TestStatusLiveAndFull(t *testing.T) {
 	history, err := openTraffic("")
 	if err != nil {
@@ -41,7 +37,7 @@ func TestStatusLiveAndFull(t *testing.T) {
 	}
 	history.add("client-a", "example.com", 123, 456)
 	history.add("client-b", "example.org", 7, 8)
-	s := &service{history: history, session: "test-session", listener: statusTestListener{}, cellularOnly: true}
+	s := &service{history: history, session: "test-session", cellularOnly: true}
 	end := s.beginFlow("10.77.0.2", "example.com:443", "TCP")
 	defer end()
 	setStatusService(t, s)
@@ -50,11 +46,8 @@ func TestStatusLiveAndFull(t *testing.T) {
 	if _, exists := live["traffic"]; exists {
 		t.Fatal("live status must omit traffic entirely")
 	}
-	history.mu.Lock()
-	rows := len(history.rows)
-	history.mu.Unlock()
-	if rows != 0 {
-		t.Fatal("live status drained traffic counters")
+	if string(live["trafficVersion"]) != "1" {
+		t.Fatalf("live status did not see pending changes: %s", live["trafficVersion"])
 	}
 	full := decodeStatus(t, true)
 	var traffic []TrafficRecord
@@ -82,7 +75,8 @@ func TestStatusLiveAndFull(t *testing.T) {
 		t.Fatalf("live fields differ: live=%s full=%s", live, full)
 	}
 	for key, want := range map[string]string{
-		"running": "true", "wireguardRunning": "false", "socksRunning": "true",
+		"running": "false", "wireguardRunning": "false",
+		"sessionBytes": "0", "dataCapReached": "false",
 		"session": `"test-session"`, "wireguard": `""`, "cellularOnly": "true",
 	} {
 		if string(live[key]) != want {
@@ -93,7 +87,7 @@ func TestStatusLiveAndFull(t *testing.T) {
 	if err := json.Unmarshal(live["connections"], &flows); err != nil || !reflect.DeepEqual(flows, s.flowSnapshot()) {
 		t.Fatalf("connections = %+v, error = %v", flows, err)
 	}
-	if len(live) != 8 {
+	if len(live) != 10 {
 		t.Fatalf("unexpected live fields: %v", live)
 	}
 }
@@ -102,7 +96,10 @@ func TestStatusEmptyCompatibility(t *testing.T) {
 	for _, s := range []*service{nil, {history: &trafficStore{}}} {
 		setStatusService(t, s)
 		full := decodeStatus(t, true)
-		if string(full["traffic"]) != "[]" || string(full["connections"]) != "[]" || string(full["running"]) != "false" {
+		if string(full["traffic"]) != "[]" || string(full["connections"]) != "[]" ||
+			string(full["running"]) != "false" || string(full["wireguardRunning"]) != "false" ||
+			string(full["trafficVersion"]) != "0" || string(full["sessionBytes"]) != "0" ||
+			string(full["dataCapReached"]) != "false" || full["dataCapBytes"] != nil {
 			t.Fatalf("unexpected empty status: %s", full)
 		}
 		live := decodeStatus(t, false)
@@ -118,7 +115,12 @@ func TestStatusEmptyCompatibility(t *testing.T) {
 
 func TestStatusConcurrentLifecycle(t *testing.T) {
 	setStatusService(t, nil)
-	s := &service{session: "active", listener: statusTestListener{}}
+	private, public := pair(t)
+	if err := start(Config{PrivateKey: private, PeerPublicKey: public, WireGuardPort: freePort(t, "udp")}); err != nil {
+		t.Fatal(err)
+	}
+	s := current
+	t.Cleanup(s.stop)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -133,10 +135,11 @@ func TestStatusConcurrentLifecycle(t *testing.T) {
 		}
 	}()
 	defer wg.Wait()
+	session := fmt.Sprintf("%q", s.session)
 	for i := 0; i < 500; i++ {
 		status := decodeStatus(t, i%2 == 0)
 		running := string(status["running"]) == "true"
-		if running != (string(status["session"]) == `"active"`) || running != (string(status["socksRunning"]) == "true") {
+		if running != (string(status["session"]) == session) || running != (string(status["wireguardRunning"]) == "true") {
 			t.Fatalf("inconsistent lifecycle snapshot: %s", status)
 		}
 	}

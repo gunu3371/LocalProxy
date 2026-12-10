@@ -2,17 +2,17 @@
 
 ## 셀룰러 전용 인터넷 출구
 
-상태: **구현 완료 · iPhone 17 실기기 검증 완료(공유기 Wi-Fi DHCP + IPv6 전용/464XLAT 셀룰러)**. 서버 탭의 ‘인터넷 출구’에서 선택한다. 기본값인 자동 모드는 iOS 기본 주소 조회와 라우팅을 사용한다.
+셀룰러 전용 출구의 기본 동작은 iPhone 17에서 검증했다(공유기 Wi-Fi DHCP + IPv6 전용/464XLAT 셀룰러). 아래 추가 기능의 실기기 검증은 별도다. 서버 탭의 ‘인터넷 출구’에서 선택한다. 기본값인 자동 모드는 iOS 기본 주소 조회와 라우팅을 사용한다.
 
 목표는 iPhone이 공유기 Wi-Fi에 연결된 상태에서, 같은 공유기의 클라이언트 요청은 Wi-Fi로 받고 인터넷 목적지로의 연결은 iPhone 셀룰러 데이터로 내보내는 것이다.
 
 ```
-클라이언트 → 공유기 Wi-Fi → iPhone SOCKS5/WireGuard 서버
+클라이언트 → 공유기 Wi-Fi → iPhone WireGuard 서버
                                   ↓
                          iPhone 셀룰러 → 인터넷
 ```
 
-다른 기기는 iPhone의 SOCKS5 또는 WireGuard 서버에 명시적으로 연결해야 한다. 공유기 전체의 기본 게이트웨이나 시스템 IP 포워딩을 변경하는 기능은 포함하지 않는다.
+다른 기기는 iPhone의 WireGuard 서버에 명시적으로 연결해야 한다. 공유기 전체의 기본 게이트웨이나 시스템 IP 포워딩을 변경하는 기능은 포함하지 않는다.
 
 ## 사용자 설정과 동작
 
@@ -20,7 +20,7 @@
 - 자동은 현재처럼 iOS가 외부 연결 경로를 선택한다.
 - 셀룰러 전용은 외부 TCP·UDP 연결에 셀룰러 인터페이스를 필수 조건으로 지정한다.
 - 셀룰러를 사용할 수 없으면 Wi-Fi로 조용히 전환하지 않는다. 실패 원인과 복구 상태를 표시한다.
-- 정책은 저장하고, 변경은 두 서버를 중지한 상태에서 적용한다. 기존 연결이 예기치 않게 다른 출구로 이동하지 않도록 한다.
+- 정책은 저장하고, 변경은 서버를 중지한 상태에서 적용한다. 기존 연결이 예기치 않게 다른 출구로 이동하지 않도록 한다.
 - 클라이언트 설정 내보내기의 인터페이스 선택은 수신 주소/Endpoint 선택이다. 인터넷 출구 정책과 독립적으로 유지한다.
 - 엄격한 셀룰러 전용 모드에서는 공유기 내부 사설 목적지에 접근하지 못할 수 있음을 설정에서 설명한다. LAN 트래픽의 예외 라우팅은 초기 범위에서 제외한다.
 
@@ -29,16 +29,15 @@
 ### 외부 소켓 어댑터
 
 1. `nw_path_monitor(nw_interface_type_cellular)`로 활성 셀룰러 인터페이스(`pdp_ip*`)와 IPv4/IPv6 지원 여부를 실시간 추적한다.
-2. IP 리터럴 목적지(WireGuard TCP·UDP)는 활성 셀룰러 인터페이스에 `IPV6_BOUND_IF`/`IP_BOUND_IF`로 직접 바인딩한 네이티브 Go BSD 소켓을 사용한다. IPv6 전용 셀룰러(`v4=0, v6=1`, 464XLAT/NAT64 환경)에서는 Wi-Fi 연결 중 `Network.framework`가 IPv4 리터럴에서 `path=unsatisfied`로 정체되는 iOS 동작을 우회하기 위해 RFC 6052 Well-Known Prefix(`64:ff9b::/96`)로 IPv6 주소를 합성해 `IPV6_BOUND_IF`로 직접 연결한다.
-3. 도메인 목적지(SOCKS5 등)와 폴백 경로에는 `Network.framework`의 `nw_connection_t`(`nw_parameters_set_required_interface_type(..., nw_interface_type_cellular)`, `TCP_NODELAY`, 파이프라이닝 I/O)를 사용한다.
+2. IP 리터럴 목적지(WireGuard TCP·UDP)는 활성 셀룰러 인터페이스에 `IPV6_BOUND_IF`/`IP_BOUND_IF`로 직접 바인딩한 네이티브 Go BSD 소켓을 사용한다. IPv6 전용 셀룰러(`v4=0, v6=1`)에서는 RFC 7050(`ipv4only.arpa`)으로 통신사 NAT64 접두사를 찾아 캐시한다. 탐색 실패 시 `64:ff9b::/96`을 사용하며 RFC 6052로 합성한 IPv6 목적지에 연결한다.
+3. 도메인 목적지와 폴백 경로에는 `Network.framework`의 `nw_connection_t`(`nw_parameters_set_required_interface_type(..., nw_interface_type_cellular)`, `TCP_NODELAY`, 파이프라이닝 I/O)를 사용한다.
 4. 사설·루프백·브로드캐스트·멀티캐스트·터널 내부 IP 리터럴은 셀룰러 전용 모드에서 `nw_connection` 대기 없이 즉시 `ENETUNREACH`로 거절한다.
-5. SOCKS5 수신 소켓과 UDP 릴레이, WireGuard의 외부 터널 수신 소켓은 Wi-Fi/USB 클라이언트가 접근할 수 있게 유지한다. WireGuard UDP 소켓에는 Wi-Fi 절전 지연을 줄이기 위해 `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`와 단계적 버퍼 크기를 적용한다.
-6. WireGuard의 IPv4 ICMP Echo는 자동 모드에서 기본 경로를 사용한다. 셀룰러 전용 모드에서는 ICMP 소켓을 활성 셀룰러 인터페이스에 고정한다.
+5. WireGuard의 외부 터널 수신 소켓은 Wi-Fi/USB 클라이언트가 접근할 수 있게 유지한다. WireGuard UDP 소켓에는 Wi-Fi 절전 지연을 줄이기 위해 `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`와 단계적 버퍼 크기를 적용한다.
+6. WireGuard는 IPv4 ICMP Echo와 네이티브 IPv6 ICMPv6 Echo를 중계하며 합계 128세션을 허용한다. 자동 모드는 기본 경로를 사용하고 셀룰러 전용 모드는 ICMP 소켓을 활성 셀룰러 인터페이스에 고정한다. IPv6 전용 셀룰러에서 IPv4 Echo는 NAT64를 통해 ICMPv6 Echo로 변환한다.
 
 ### 주소 조회와 회선 변경
 
 - 도메인 조회와 IPv4/IPv6 연결은 가능한 한 Network.framework와 iOS 기본 처리에 맡긴다.
-- 앱 자체 NAT64 대역 탐색, 접두사 캐시, IPv6 주소 합성을 다시 추가하지 않는다.
 - IPv4 리터럴, IPv6 전용 셀룰러망, 클라이언트가 도메인을 직접 전달하는 경우를 각각 실기기에서 검증한다. OS가 모든 IPv4 리터럴을 자동 변환한다고 가정하지 않는다.
 - 셀룰러 경로를 잃은 기존 연결은 종료하고 복구 후 새 연결을 허용한다. 개별 연결 시도는 최대 15초 대기한다.
 - 연결 준비 전 무제한 버퍼링을 막고 TCP 역압력, UDP 데이터그램 경계, 읽기/쓰기 제한 시간과 서버 종료를 보존한다.
@@ -60,7 +59,7 @@
 
 ### 2. 중계 통합
 
-- SOCKS5 TCP/UDP와 WireGuard TCP/UDP 모두에서 기능을 확인한다.
+- WireGuard의 TCP·UDP 중계에서 기능을 확인한다.
 - 동시 클라이언트, 대용량 TCP, DNS UDP, IPv6, 타임아웃, 취소, 서버별 독립 종료를 검사한다.
 - 셀룰러 복구 시 새 연결이 가능하고 끊어진 기존 흐름을 무한 대기시키지 않는지 확인한다.
 
@@ -71,6 +70,11 @@
 - 정책을 바꾸지 않은 기존 설정 파일과 클라이언트 키가 계속 동작하는지 확인한다.
 - 실기기 결과를 문서화하고, 실패 시 자동 모드로 사용자가 명시적으로 되돌릴 수 있도록 한다.
 
-## 현재 유지할 사항
+## 추가 구현
 
-SOCKS5 TCP/UDP, 다중 WireGuard 클라이언트, QR/설정 내보내기, 서버별 ON/OFF, 트래픽 히스토리, CPU·메모리 모니터, 버퍼 재사용과 누적 통계 최적화는 기존 기능이다. 셀룰러 전용 출구 기능과 혼동하지 않는다. 통신사의 테더링 분류나 제한 우회를 보장하지 않는다.
+- 셀룰러 TCP 수신은 128 KiB 초과 다운로드에 RTT 기반 페이싱을 적용하고 BSD TCP 소켓의 `SO_RCVBUF`를 64 KiB로 설정한다. TCP 포워더는 외부 연결 시도를 512슬롯 중 384개로 제한해 DNS·새 SYN용 128슬롯을 남긴다.
+- 기본 하단 탭은 **서버 · WireGuard · DNS**다. 피어 추가·편집·사용 여부·삭제·PSK와 DNS 전달 변경은 실행 중 적용한다. MTU·인터넷 출구는 중지 후 변경한다. WireGuard는 포트 설정, 클라이언트 설정용 DNS, 피어별 PSK, LAN 우회용 `AllowedIPs`, 설정 복사·공유를 제공한다.
+- DNS 탭은 프리셋·캐시 비우기·최근 질의 100건 검색과 오류 필터를 제공한다. `HTTPS`/`SVCB` 주소 힌트를 트래픽 히스토리의 도메인 표시에 사용한다.
+- 히스토리는 최신 4,096행으로 제한하고 기기별·전체 삭제, 삭제된 피어의 기록 정리, CSV·JSON 내보내기를 지원한다. 세션 데이터 한도·배터리 부족 자동 중지·로컬 알림은 선택 사항이다. 확장의 Go 소프트 메모리 한도는 32 MiB다.
+- 웹 디버그는 LAN·루프백에서 접근할 수 있으며 공인 IP에 HTTP 403, 중복 셀룰러 프로브 요청에 HTTP 429를 반환한다. 대시보드에는 WireGuard·DNS·출구 상태와 지연 및 패킷 드롭 통계를 표시한다.
+- iOS 단축어는 서버 시작·중지·상태 조회를 제공하고 Live Activity는 중지 링크(`localproxy://stop`)를 제공한다.

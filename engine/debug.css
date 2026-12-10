@@ -1,5 +1,5 @@
-:root { color-scheme: light dark; --bg: #fff; --ink: #1c1c1e; --muted: #59595f; --line: #d1d1d6; --surface: #f2f2f7; --action: #005bc4; }
-@media (prefers-color-scheme: dark) { :root { --bg: #1c1c1e; --ink: #f2f2f7; --muted: #aeaeb2; --line: #48484a; --surface: #2c2c2e; --action: #75b6ff; } }
+:root { color-scheme: light dark; --bg: #fff; --ink: #1c1c1e; --muted: #59595f; --line: #d1d1d6; --surface: #f2f2f7; --action: #005bc4; --ok: #157f3d; --ok-bg: #ecfdf3; --warn: #b45309; --warn-bg: #fffbeb; --crit: #b42318; --crit-bg: #fef3f2; --series-a: #005bc4; --series-b: #157f3d; }
+@media (prefers-color-scheme: dark) { :root { --bg: #1c1c1e; --ink: #f2f2f7; --muted: #aeaeb2; --line: #48484a; --surface: #2c2c2e; --action: #75b6ff; --ok: #4ade80; --ok-bg: #12291c; --warn: #fbbf24; --warn-bg: #2e2411; --crit: #ffb4ab; --crit-bg: #361717; --series-a: #75b6ff; --series-b: #4ade80; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 main { max-width: 1200px; margin: auto; padding: 32px 24px; }
@@ -33,7 +33,34 @@ th { background: var(--surface); white-space: nowrap; font-weight: 600; }
 tr:last-child td { border-bottom: 0; }
 td { min-width: 125px; } td:first-child { min-width: 200px; }
 .key { display: block; max-width: 310px; overflow-wrap: anywhere; font: 0.8125rem/1.6 ui-monospace, monospace; }
+.dns-scroll { max-height: 24rem; overflow: auto; }
+.dns-scroll th { position: sticky; top: 0; }
+.dns-scroll td { min-width: 0; }
+.dns-scroll td:nth-child(2) { min-width: 10rem; overflow-wrap: anywhere; }
 pre { overflow: auto; max-height: 420px; padding: 16px; background: var(--surface); font: 0.8125rem/1.7 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: var(--line) var(--surface); }
 summary { cursor: pointer; padding: 12px 0; min-height: 44px; }
 footer { margin-top: 32px; font-size: 0.875rem; }
+.pprof-controls { margin-top: 10px; }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin: 20px 0 8px; }
+.section-head h3 { margin: 0; }
+select { min-height: 44px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.findings { list-style: none; padding: 0; margin: 10px 0 14px; display: grid; gap: 8px; }
+.finding { padding: 10px 14px; border-radius: 8px; border-left: 4px solid var(--line); background: var(--surface); }
+.finding strong { display: block; margin-bottom: 2px; }
+.finding-ok { border-left-color: var(--ok); background: var(--ok-bg); }
+.finding-ok strong { color: var(--ok); }
+.finding-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+.finding-warn strong { color: var(--warn); }
+.finding-critical { border-left-color: var(--crit); background: var(--crit-bg); }
+.finding-critical strong { color: var(--crit); }
+.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 10px 0 18px; }
+.chart-card { padding: 12px 14px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
+.chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; font-size: 0.875rem; font-variant-numeric: tabular-nums; }
+.chart-title { color: var(--muted); font-weight: 600; }
+.chart-val { font-weight: 600; }
+.chart-svg { display: block; width: 100%; height: 64px; overflow: visible; }
+.chart-line-a { fill: none; stroke: var(--series-a); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.chart-line-b { fill: none; stroke: var(--series-b); stroke-width: 2; stroke-dasharray: 4 2; vector-effect: non-scaling-stroke; }
+.chart-axis { stroke: var(--line); stroke-width: 1; }
+.chart-legend { margin-top: 4px; font-size: 0.75rem; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
 @media (max-width: 600px) { main { padding: 24px 16px; } h1 { font-size: 1.75rem; } .controls { gap: 8px; } th, td { padding: 10px; } }

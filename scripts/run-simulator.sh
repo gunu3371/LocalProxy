@@ -15,6 +15,7 @@ ditto --norsrc --noextattr "$ROOT/DerivedData/Build/Products/Debug-iphonesimulat
 xattr -cr "$APP"
 xcrun simctl boot "$DEVICE" 2>/dev/null || true
 xcrun simctl bootstatus "$DEVICE" -b
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")"
 xcrun simctl install "$DEVICE" "$APP"
-xcrun simctl terminate "$DEVICE" local.localproxy 2>/dev/null || true
-xcrun simctl launch "$DEVICE" local.localproxy --smoke-server "$@"
+xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" 2>/dev/null || true
+xcrun simctl launch "$DEVICE" "$BUNDLE_ID" --smoke-server "$@"

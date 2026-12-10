@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"time"
@@ -146,10 +147,10 @@ func TestGatewayCloseReleasesNICsAndWorkers(t *testing.T) {
 func TestServerRestartReleasesHistoryAndConnections(t *testing.T) {
 	setStatusService(t, nil)
 	t.Cleanup(LPStop)
-	no := false
+	private, public := pair(t)
 	path := filepath.Join(t.TempDir(), "history.json")
 	for i := 1; i <= 10; i++ {
-		cfg := Config{HistoryPath: path, EnableWireGuard: &no, SOCKSPort: freePort(t, "tcp")}
+		cfg := Config{HistoryPath: path, PrivateKey: private, PeerPublicKey: public, WireGuardPort: freePort(t, "udp")}
 		if err := start(cfg); err != nil {
 			t.Fatal(err)
 		}
@@ -176,5 +177,17 @@ func TestServerRestartReleasesHistoryAndConnections(t *testing.T) {
 		if loaded == h || loaded.savingDone != nil || len(rows) != 1 || rows[0].Uploaded != int64(i*3) || rows[0].Downloaded != int64(i*4) {
 			t.Fatalf("restart %d lost history or retained the old store: %+v", i, rows)
 		}
+	}
+}
+
+func TestSetMemoryLimit(t *testing.T) {
+	before := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(before) })
+	const limit = 64 * 1024 * 1024
+	setMemoryLimit(limit)
+	setMemoryLimit(0)
+	setMemoryLimit(-1)
+	if got := debug.SetMemoryLimit(-1); got != limit {
+		t.Fatalf("memory limit = %d, want %d", got, limit)
 	}
 }

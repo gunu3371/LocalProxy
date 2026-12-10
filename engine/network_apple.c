@@ -3,6 +3,7 @@
 #include "network_apple.h"
 #include "_cgo_export.h"
 #include <errno.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,6 +27,10 @@ nw_connection_t lp_network_create(const char *host, const char *port, bool udp, 
     } else {
         parameters = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, ^(nw_protocol_options_t tcp_options) {
             nw_tcp_options_set_no_delay(tcp_options, true);
+            nw_tcp_options_set_enable_keepalive(tcp_options, true);
+            nw_tcp_options_set_keepalive_idle_time(tcp_options, 60);
+            nw_tcp_options_set_keepalive_interval(tcp_options, 30);
+            nw_tcp_options_set_keepalive_count(tcp_options, 4);
         });
     }
     nw_parameters_set_required_interface_type(parameters, required);
@@ -72,7 +77,6 @@ static _Atomic uint32_t cellular_interface_index;
 static _Atomic bool cellular_has_v4;
 static _Atomic bool cellular_has_v6;
 static pthread_mutex_t cellular_info_mu = PTHREAD_MUTEX_INITIALIZER;
-static nw_interface_t cellular_interface_ref = NULL;
 static char cellular_monitor_summary[160] = "monitor=unstarted";
 
 uint32_t lp_network_cellular_interface_index(void) {
@@ -92,37 +96,6 @@ void lp_network_cellular_monitor_info(char *buf, size_t len) {
     pthread_mutex_unlock(&cellular_info_mu);
 }
 
-nw_connection_t lp_network_create_bound_cellular(const char *host, const char *port, bool udp) {
-    nw_interface_t iface = NULL;
-    pthread_mutex_lock(&cellular_info_mu);
-    if (cellular_interface_ref) {
-        iface = cellular_interface_ref;
-        nw_retain(iface);
-    }
-    pthread_mutex_unlock(&cellular_info_mu);
-    if (!iface) return NULL;
-    nw_endpoint_t endpoint = nw_endpoint_create_host(host, port);
-    if (!endpoint) {
-        nw_release(iface);
-        return NULL;
-    }
-    nw_parameters_t parameters;
-    if (udp) {
-        parameters = nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
-    } else {
-        parameters = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, ^(nw_protocol_options_t tcp_options) {
-            nw_tcp_options_set_no_delay(tcp_options, true);
-        });
-    }
-    nw_parameters_require_interface(parameters, iface);
-    nw_parameters_set_service_class(parameters, nw_service_class_responsive_data);
-    nw_connection_t connection = nw_connection_create(endpoint, parameters);
-    nw_release(parameters);
-    nw_release(endpoint);
-    nw_release(iface);
-    return connection;
-}
-
 void lp_network_monitor_cellular(void) {
     // Share one interface monitor in the process. A connection-specific path can
     // disappear after a normal TCP FIN while its receive buffer still holds data.
@@ -133,29 +106,36 @@ void lp_network_monitor_cellular(void) {
     nw_path_monitor_set_queue(monitor, queue);
     dispatch_release(queue);
     __block bool available = false;
+    __block bool prev_v4 = false;
+    __block bool received_update = false;
     __block uint32_t prev_index = 0;
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
         bool was_available = available;
+        bool was_v4 = prev_v4;
         uint32_t old_index = prev_index;
         nw_path_status_t st = nw_path_get_status(path);
         available = st == nw_path_status_satisfied;
         __block uint32_t index = 0;
-        __block nw_interface_t found = NULL;
+        char ifname[IFNAMSIZ] = "none";
+        char *name_buffer = ifname;
         if (available) {
             nw_path_enumerate_interfaces(path, ^bool(nw_interface_t interface) {
                 if (nw_interface_get_type(interface) != nw_interface_type_cellular) return true;
                 index = nw_interface_get_index(interface);
-                found = interface;
-                nw_retain(found);
-                return index == 0;
+                if (index == 0) return true;
+                const char *name = nw_interface_get_name(interface);
+                if (name) strlcpy(name_buffer, name, IFNAMSIZ);
+                return false;
             });
         }
         bool v4 = available && nw_path_has_ipv4(path);
         bool v6 = available && nw_path_has_ipv6(path);
-        const char *ifname = (found && nw_interface_get_name(found)) ? nw_interface_get_name(found) : "none";
+        if ((was_available && !available) || (old_index != 0 && old_index != index)) {
+            // Invalidate the old interface before Go sweeps its connections.
+            atomic_store(&cellular_interface_index, 0);
+            lpNetworkCellularUnavailable();
+        }
         pthread_mutex_lock(&cellular_info_mu);
-        if (cellular_interface_ref) nw_release(cellular_interface_ref);
-        cellular_interface_ref = found;
         snprintf(cellular_monitor_summary, sizeof(cellular_monitor_summary),
                  "status=%d reason=%d if=%s(%u) v4=%d v6=%d dns=%d",
                  (int)st, (int)nw_path_get_unsatisfied_reason(path), ifname, index,
@@ -165,11 +145,13 @@ void lp_network_monitor_cellular(void) {
         atomic_store(&cellular_has_v6, v6);
         atomic_store(&cellular_interface_index, index);
         prev_index = index;
-        if ((was_available && !available) || (old_index != 0 && index != 0 && old_index != index)) {
-            lpNetworkCellularUnavailable();
-        }
-        if (available && !v4 && v6 && (index != old_index || !was_available)) {
+        prev_v4 = v4;
+        if (available && !v4 && v6 && (index != old_index || !was_available || was_v4)) {
             lpNetworkCellularNAT64Refresh(index);
+        }
+        if (!received_update) {
+            received_update = true;
+            lpNetworkCellularMonitorReady();
         }
     });
     nw_path_monitor_start(monitor);

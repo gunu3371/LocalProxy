@@ -13,7 +13,7 @@ struct LocalProxyLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: LocalProxyActivityAttributes.self) { context in
             LockScreenView(attributes: context.attributes, state: context.state)
-                .padding(16)
+                .padding(12)
                 .activityBackgroundTint(Color(.systemBackground).opacity(0.85))
                 .activitySystemActionForegroundColor(.primary)
         } dynamicIsland: { context in
@@ -27,22 +27,34 @@ struct LocalProxyLiveActivity: Widget {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(state.wireGuard ? .green : .secondary)
+                    .lineLimit(1)
+                    // The expanded island's corners curve into the side
+                    // regions; inset so the content is not clipped.
+                    .padding(.leading, 8)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     EgressBadge(state: state)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 8)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack {
+                    HStack(spacing: 12) {
                         RateView(symbol: "arrow.up", value: state.uploadRate)
-                        Spacer()
+                            .frame(width: 92, alignment: .leading)
                         RateView(symbol: "arrow.down", value: state.downloadRate)
-                        Spacer()
-                        Text(timerInterval: context.attributes.startedAt...Date.distantFuture, countsDown: false)
+                            .frame(width: 92, alignment: .leading)
+                        Spacer(minLength: 4)
+                        // Text(timerInterval:) is greedy; a fixed width keeps
+                        // it flush right under the egress badge.
+                        Text(timerInterval: (context.state.runningSince ?? context.attributes.startedAt)...Date.distantFuture, countsDown: false)
                             .monospacedDigit()
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: 64, alignment: .trailing)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 56, alignment: .trailing)
                     }
+                    .padding(.horizontal, 8)
                 }
             } compactLeading: {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -65,12 +77,12 @@ private struct LockScreenView: View {
     let state: LocalProxyActivityAttributes.ContentState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Label("LocalProxy", systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.headline)
                 Spacer()
-                Text(timerInterval: attributes.startedAt...Date.distantFuture, countsDown: false)
+                Text(timerInterval: (state.runningSince ?? attributes.startedAt)...Date.distantFuture, countsDown: false)
                     .monospacedDigit()
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -80,24 +92,35 @@ private struct LockScreenView: View {
             HStack(spacing: 8) {
                 ServerChip(title: "WireGuard", on: state.wireGuard,
                            detail: state.wireGuard ? "\(state.activePeers)/\(state.totalPeers) 연결" : nil)
-                if state.socks { ServerChip(title: "SOCKS5", on: true, detail: nil) }
                 Spacer(minLength: 0)
                 EgressBadge(state: state)
             }
-            HStack {
+            HStack(spacing: 12) {
+                // Fixed-width columns keep the row from shifting as rates change.
                 RateView(symbol: "arrow.up", value: state.uploadRate)
-                Spacer()
+                    .frame(width: 92, alignment: .leading)
                 RateView(symbol: "arrow.down", value: state.downloadRate)
-                Spacer()
+                    .frame(width: 92, alignment: .leading)
+                Spacer(minLength: 4)
                 Text("↑ \(LiveActivityFormat.bytes(state.uploaded)) · ↓ \(LiveActivityFormat.bytes(state.downloaded))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            Text("\(LiveActivityFormat.modeName(attributes.mode)) · 활성 연결 \(state.connections)개")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("\(LiveActivityFormat.modeName(attributes.mode)) · 활성 연결 \(state.connections)개")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let stopURL = URL(string: "localproxy://stop") {
+                    Link(destination: stopURL) {
+                        Label("서버 중지", systemImage: "stop.circle")
+                            .font(.subheadline)
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
         }
     }
 }
@@ -145,5 +168,6 @@ private struct RateView: View {
             .font(.subheadline.weight(.semibold))
             .monospacedDigit()
             .lineLimit(1)
+            .minimumScaleFactor(0.8)
     }
 }

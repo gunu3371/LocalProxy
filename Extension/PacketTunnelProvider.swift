@@ -3,17 +3,19 @@ import NetworkExtension
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let usageSampler = ProcessUsageSampler()
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        Engine.setMemoryLimit(bytes: 32 * 1024 * 1024)
         do {
             let data = (options?["config"] as? Data) ?? KeyStore.load(account: "extension-config")
             guard let data else { throw NSError(domain: "LocalProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: "앱에서 서버를 시작해 주세요."]) }
-            let config = try JSONDecoder().decode(ServerConfiguration.self, from: data)
-            try KeyStore.save(data, account: "extension-config")
+            var config = try JSONDecoder().decode(ServerConfiguration.self, from: data)
+            config.EnableWireGuard = true
+            try KeyStore.save(JSONEncoder().encode(config), account: "extension-config")
             let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "192.0.2.1")
             let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.255"])
             // No default route: the userspace gateway must use the physical uplink.
             ipv4.includedRoutes = []; settings.ipv4Settings = ipv4
             settings.mtu = 1280
-            setTunnelNetworkSettings(settings) { error in
+            setTunnelNetworkSettings(settings) { [config] error in
                 if let error { completionHandler(error); return }
                 do { try Engine.start(config); completionHandler(nil) } catch { completionHandler(error) }
             }
@@ -26,9 +28,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         do {
-            let config = try JSONDecoder().decode(ServerConfiguration.self, from: messageData)
-            try Engine.configure(config)
-            try KeyStore.save(messageData, account: "extension-config")
+            let command = String(decoding: messageData, as: UTF8.self)
+            if command == "flush-dns" {
+                Engine.flushDNS()
+            } else if command.hasPrefix("clear-traffic:") {
+                try Engine.clearTraffic(clientKey: String(command.dropFirst("clear-traffic:".count)))
+            } else if command.hasPrefix("prune-traffic:") {
+                let keys = Data(command.dropFirst("prune-traffic:".count).utf8)
+                try Engine.pruneTraffic(keepKeys: JSONDecoder().decode([String].self, from: keys))
+            } else {
+                let config = try JSONDecoder().decode(ServerConfiguration.self, from: messageData)
+                let previous = KeyStore.load(account: "extension-config")
+                try KeyStore.save(messageData, account: "extension-config")
+                do { try Engine.configure(config) }
+                catch {
+                    if let previous { try? KeyStore.save(previous, account: "extension-config") }
+                    throw error
+                }
+            }
             completionHandler?(Data("ok".utf8))
         } catch { completionHandler?(Data(error.localizedDescription.utf8)) }
     }

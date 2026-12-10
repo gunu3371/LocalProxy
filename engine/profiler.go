@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -161,24 +164,83 @@ type SlowEvent struct {
 	Detail     string  `json:"detail,omitempty"`
 }
 
+type RuntimeStats struct {
+	Goroutines       int     `json:"goroutines"`
+	HeapAllocBytes   uint64  `json:"heapAllocBytes"`
+	HeapInuseBytes   uint64  `json:"heapInuseBytes"`
+	HeapObjects      uint64  `json:"heapObjects"`
+	SysBytes         uint64  `json:"sysBytes"`
+	MemoryLimitBytes int64   `json:"memoryLimitBytes"`
+	NumGC            uint32  `json:"numGC"`
+	LastGCPauseMs    float64 `json:"lastGCPauseMs"`
+	MaxGCPauseMs     float64 `json:"maxGCPauseMs"`
+	GCPauseTotalMs   float64 `json:"gcPauseTotalMs"`
+}
+
+type ThroughputStats struct {
+	TunRxPackets   int64   `json:"tunRxPackets"`
+	TunRxBytes     int64   `json:"tunRxBytes"`
+	TunTxPackets   int64   `json:"tunTxPackets"`
+	TunTxBytes     int64   `json:"tunTxBytes"`
+	TunRxBytesPerS float64 `json:"tunRxBytesPerSec"`
+	TunTxBytesPerS float64 `json:"tunTxBytesPerSec"`
+	TunRxPktsPerS  float64 `json:"tunRxPktsPerSec"`
+	TunTxPktsPerS  float64 `json:"tunTxPktsPerSec"`
+}
+
+type TimelineSample struct {
+	UnixSec        int64   `json:"unixSec"`
+	RxBytesPerSec  float64 `json:"rxBytesPerSec"`
+	TxBytesPerSec  float64 `json:"txBytesPerSec"`
+	RxPktsPerSec   float64 `json:"rxPktsPerSec"`
+	TxPktsPerSec   float64 `json:"txPktsPerSec"`
+	TunQueueDepth  int64   `json:"tunQueueDepth"`
+	TunQueuePeak   int64   `json:"tunQueuePeak"`
+	DropsDelta     int64   `json:"dropsDelta"`
+	DialsDelta     int64   `json:"dialsDelta"`
+	SlowDelta      int64   `json:"slowDelta"`
+	ActiveDials    int64   `json:"activeDials"`
+	Goroutines     int     `json:"goroutines"`
+	HeapAllocBytes uint64  `json:"heapAllocBytes"`
+}
+
+type DiagnosticFinding struct {
+	Severity string `json:"severity"`
+	Category string `json:"category"`
+	Title    string `json:"title"`
+	Detail   string `json:"detail"`
+}
+
 type ProfilerSnapshot struct {
-	UptimeSeconds    int64                 `json:"uptimeSeconds"`
-	Stages           map[string]StageStats `json:"stages"`
-	TCPDialOutcomes  DialOutcomeCounts     `json:"tcpDialOutcomes"`
-	UDPDialOutcomes  DialOutcomeCounts     `json:"udpDialOutcomes"`
-	TunQueueDepth    int64                 `json:"tunQueueDepth"`
-	TunQueueMax      int64                 `json:"tunQueueMax"`
-	TunQueueCapacity int64                 `json:"tunQueueCapacity"`
-	ActiveDials      int64                 `json:"activeDials"`
-	ActiveDialsMax   int64                 `json:"activeDialsMax"`
-	SlowEvents       []SlowEvent           `json:"slowEvents"`
+	UptimeSeconds         int64                 `json:"uptimeSeconds"`
+	Stages                map[string]StageStats `json:"stages"`
+	TCPDialOutcomes       DialOutcomeCounts     `json:"tcpDialOutcomes"`
+	UDPDialOutcomes       DialOutcomeCounts     `json:"udpDialOutcomes"`
+	TCPDialLimitDrops     int64                 `json:"tcpDialLimitDrops"`
+	TunQueueDepth         int64                 `json:"tunQueueDepth"`
+	TunQueueMax           int64                 `json:"tunQueueMax"`
+	TunQueueCapacity      int64                 `json:"tunQueueCapacity"`
+	TunQueueDropsPerFlow  int64                 `json:"tunQueueDropsPerFlow"`
+	TunQueueDropsCapacity int64                 `json:"tunQueueDropsCapacity"`
+	TunQueueDropsCoDel    int64                 `json:"tunQueueDropsCoDel"`
+	UDPFlowDrops          int64                 `json:"udpFlowDrops"`
+	ActiveDials           int64                 `json:"activeDials"`
+	ActiveDialsMax        int64                 `json:"activeDialsMax"`
+	Runtime               RuntimeStats          `json:"runtime"`
+	Throughput            ThroughputStats       `json:"throughput"`
+	Timeline              []TimelineSample      `json:"timeline"`
+	Findings              []DiagnosticFinding   `json:"findings"`
+	SlowEvents            []SlowEvent           `json:"slowEvents"`
 }
 
 const (
 	maxSlowEvents       = 50
+	maxTimelineSamples  = 60
+	timelineMinInterval = 500 * time.Millisecond
 	slowDialThreshold   = 300 * time.Millisecond
 	slowTTFBThreshold   = 500 * time.Millisecond
 	slowRelayThreshold  = 200 * time.Millisecond
+	slowDNSThreshold    = 250 * time.Millisecond
 	slowRxGapThreshold  = 250 * time.Millisecond
 	maxTrackedRxGap     = 10 * time.Second
 )
@@ -209,37 +271,71 @@ func (c *dialCounters) reset() {
 	c.errCount.Store(0)
 }
 
+type timelineBaseline struct {
+	at        time.Time
+	rxBytes   int64
+	txBytes   int64
+	rxPackets int64
+	txPackets int64
+	drops     int64
+	dials     int64
+	slows     int64
+}
+
 type latencyProfiler struct {
 	startedUnix atomic.Int64
 
-	tcpDial       latencyHist
-	udpDial       latencyHist
-	tcpTTFB       latencyHist
-	relayUpload   latencyHist
-	relayDownload latencyHist
-	tunRead       latencyHist
-	tunWrite      latencyHist
-	wgRxGap       latencyHist
+	tcpDial         latencyHist
+	udpDial         latencyHist
+	tcpTTFB         latencyHist
+	relayUpload     latencyHist
+	relayDownload   latencyHist
+	udpNATWrite     latencyHist
+	dnsUpstream     latencyHist
+	dnsCache        latencyHist
+	tunRead         latencyHist
+	tunWrite        latencyHist
+	tunQueueSojourn latencyHist
+	wgRxGap         latencyHist
 
-	tcpOutcomes dialCounters
-	udpOutcomes dialCounters
+	tcpOutcomes       dialCounters
+	udpOutcomes       dialCounters
+	tcpDialLimitDrops atomic.Int64
 
-	tunQueueDepth atomic.Int64
-	tunQueueMax   atomic.Int64
-	tunQueueCap   atomic.Int64
+	tunQueueDepth       atomic.Int64
+	tunQueueMax         atomic.Int64
+	intervalTunQueueMax atomic.Int64
+	tunQueueCap         atomic.Int64
+	tunDropsPerFlow     atomic.Int64
+	tunDropsCapacity    atomic.Int64
+	tunDropsCoDel       atomic.Int64
+	udpFlowDrops        atomic.Int64
+
+	tunRxPackets atomic.Int64
+	tunRxBytes   atomic.Int64
+	tunTxPackets atomic.Int64
+	tunTxBytes   atomic.Int64
 
 	activeDials    atomic.Int64
 	activeDialsMax atomic.Int64
+	totalDials     atomic.Int64
+	slowEventTotal atomic.Int64
 
 	lastWgRxNs atomic.Int64
 
 	eventMu    sync.Mutex
 	slowEvents []SlowEvent
+
+	timelineMu   sync.Mutex
+	timeline     []TimelineSample
+	timelineBase timelineBaseline
 }
 
 func newLatencyProfiler() *latencyProfiler {
 	p := &latencyProfiler{}
-	p.startedUnix.Store(time.Now().Unix())
+	now := time.Now()
+	p.startedUnix.Store(now.Unix())
+	p.timelineBase = timelineBaseline{at: now}
 	return p
 }
 
@@ -247,29 +343,52 @@ func (p *latencyProfiler) reset() {
 	if p == nil {
 		return
 	}
-	p.startedUnix.Store(time.Now().Unix())
+	now := time.Now()
+	p.startedUnix.Store(now.Unix())
 	p.tcpDial.reset()
 	p.udpDial.reset()
 	p.tcpTTFB.reset()
 	p.relayUpload.reset()
 	p.relayDownload.reset()
+	p.udpNATWrite.reset()
+	p.dnsUpstream.reset()
+	p.dnsCache.reset()
 	p.tunRead.reset()
 	p.tunWrite.reset()
+	p.tunQueueSojourn.reset()
 	p.wgRxGap.reset()
 	p.tcpOutcomes.reset()
 	p.udpOutcomes.reset()
-	p.tunQueueMax.Store(p.tunQueueDepth.Load())
+	p.tcpDialLimitDrops.Store(0)
+	depth := p.tunQueueDepth.Load()
+	p.tunQueueMax.Store(depth)
+	p.intervalTunQueueMax.Store(depth)
+	p.tunDropsPerFlow.Store(0)
+	p.tunDropsCapacity.Store(0)
+	p.tunDropsCoDel.Store(0)
+	p.udpFlowDrops.Store(0)
+	p.tunRxPackets.Store(0)
+	p.tunRxBytes.Store(0)
+	p.tunTxPackets.Store(0)
+	p.tunTxBytes.Store(0)
 	p.activeDialsMax.Store(p.activeDials.Load())
+	p.totalDials.Store(0)
+	p.slowEventTotal.Store(0)
 	p.lastWgRxNs.Store(0)
 	p.eventMu.Lock()
 	p.slowEvents = nil
 	p.eventMu.Unlock()
+	p.timelineMu.Lock()
+	p.timeline = nil
+	p.timelineBase = timelineBaseline{at: now}
+	p.timelineMu.Unlock()
 }
 
 func (p *latencyProfiler) recordSlow(stage, target string, d time.Duration, detail string) {
 	if p == nil {
 		return
 	}
+	p.slowEventTotal.Add(1)
 	ev := SlowEvent{
 		Time:       time.Now().Format("15:04:05.000"),
 		Stage:      stage,
@@ -289,6 +408,7 @@ func (p *latencyProfiler) beginDial() {
 	if p == nil {
 		return
 	}
+	p.totalDials.Add(1)
 	cur := p.activeDials.Add(1)
 	for {
 		mx := p.activeDialsMax.Load()
@@ -361,6 +481,68 @@ func (p *latencyProfiler) recordRelayWrite(upload bool, target string, d time.Du
 	}
 }
 
+func (p *latencyProfiler) recordDNSLookup(domain string, cached bool, d time.Duration, err error) {
+	if p == nil {
+		return
+	}
+	if cached {
+		p.dnsCache.record(d)
+		return
+	}
+	p.dnsUpstream.record(d)
+	if err != nil {
+		p.recordSlow("dns_upstream", domain, d, err.Error())
+		return
+	}
+	if d >= slowDNSThreshold {
+		p.recordSlow("dns_upstream", domain, d, "slow DNS upstream")
+	}
+}
+
+func (p *latencyProfiler) recordUDPNATWrite(target string, d time.Duration, err error) {
+	if p == nil {
+		return
+	}
+	p.udpNATWrite.record(d)
+	if err != nil {
+		p.recordSlow("udp_nat_write", target, d, err.Error())
+		return
+	}
+	if d >= slowRelayThreshold {
+		p.recordSlow("udp_nat_write", target, d, "UDP outbound write stall")
+	}
+}
+
+func (p *latencyProfiler) observeTCPDialLimitDrop() {
+	if p != nil {
+		p.tcpDialLimitDrops.Add(1)
+	}
+}
+
+func (p *latencyProfiler) observeTunRx(packets, bytes int64) {
+	if p == nil {
+		return
+	}
+	if packets > 0 {
+		p.tunRxPackets.Add(packets)
+	}
+	if bytes > 0 {
+		p.tunRxBytes.Add(bytes)
+	}
+}
+
+func (p *latencyProfiler) observeTunTx(packets, bytes int64) {
+	if p == nil {
+		return
+	}
+	if packets > 0 {
+		p.tunTxPackets.Add(packets)
+	}
+	if bytes > 0 {
+		p.tunTxBytes.Add(bytes)
+	}
+}
+
 func (p *latencyProfiler) observeTunQueue(depth, capacity int) {
 	if p == nil {
 		return
@@ -374,6 +556,12 @@ func (p *latencyProfiler) observeTunQueue(depth, capacity int) {
 			break
 		}
 	}
+	for {
+		mx := p.intervalTunQueueMax.Load()
+		if d <= mx || p.intervalTunQueueMax.CompareAndSwap(mx, d) {
+			break
+		}
+	}
 }
 
 func (p *latencyProfiler) recordTunRead(d time.Duration) {
@@ -381,6 +569,12 @@ func (p *latencyProfiler) recordTunRead(d time.Duration) {
 		return
 	}
 	p.tunRead.record(d)
+}
+
+func (p *latencyProfiler) observeUDPFlowDrop() {
+	if p != nil {
+		p.udpFlowDrops.Add(1)
+	}
 }
 
 func (p *latencyProfiler) recordTunWrite(d time.Duration) {
@@ -411,13 +605,247 @@ func (p *latencyProfiler) observeWireGuardRx() {
 	}
 }
 
+func readRuntimeStats() RuntimeStats {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	var lastPauseNs, maxPauseNs uint64
+	if m.NumGC > 0 {
+		lastPauseNs = m.PauseNs[(m.NumGC+255)%256]
+		limit := int(m.NumGC)
+		if limit > len(m.PauseNs) {
+			limit = len(m.PauseNs)
+		}
+		for i := 0; i < limit; i++ {
+			if m.PauseNs[i] > maxPauseNs {
+				maxPauseNs = m.PauseNs[i]
+			}
+		}
+	}
+	memLimit := debug.SetMemoryLimit(-1)
+	if memLimit == math.MaxInt64 {
+		memLimit = 0
+	}
+	return RuntimeStats{
+		Goroutines:       runtime.NumGoroutine(),
+		HeapAllocBytes:   m.HeapAlloc,
+		HeapInuseBytes:   m.HeapInuse,
+		HeapObjects:      m.HeapObjects,
+		SysBytes:         m.Sys,
+		MemoryLimitBytes: memLimit,
+		NumGC:            m.NumGC,
+		LastGCPauseMs:    roundMs(float64(lastPauseNs) / 1e6),
+		MaxGCPauseMs:     roundMs(float64(maxPauseNs) / 1e6),
+		GCPauseTotalMs:   roundMs(float64(m.PauseTotalNs) / 1e6),
+	}
+}
+
+func (p *latencyProfiler) sampleTimeline(now time.Time, rt RuntimeStats, totalDrops int64) []TimelineSample {
+	p.timelineMu.Lock()
+	defer p.timelineMu.Unlock()
+
+	if p.timelineBase.at.IsZero() {
+		p.timelineBase.at = now
+	}
+	elapsed := now.Sub(p.timelineBase.at)
+	if len(p.timeline) == 0 || elapsed >= timelineMinInterval {
+		rxBytes := p.tunRxBytes.Load()
+		txBytes := p.tunTxBytes.Load()
+		rxPkts := p.tunRxPackets.Load()
+		txPkts := p.tunTxPackets.Load()
+		dials := p.totalDials.Load()
+		slows := p.slowEventTotal.Load()
+		depth := p.tunQueueDepth.Load()
+		peak := p.intervalTunQueueMax.Swap(depth)
+		if depth > peak {
+			peak = depth
+		}
+
+		var rxBps, txBps, rxPps, txPps float64
+		if sec := elapsed.Seconds(); sec > 0 {
+			if d := rxBytes - p.timelineBase.rxBytes; d > 0 {
+				rxBps = math.Round(float64(d)/sec*10) / 10
+			}
+			if d := txBytes - p.timelineBase.txBytes; d > 0 {
+				txBps = math.Round(float64(d)/sec*10) / 10
+			}
+			if d := rxPkts - p.timelineBase.rxPackets; d > 0 {
+				rxPps = math.Round(float64(d)/sec*10) / 10
+			}
+			if d := txPkts - p.timelineBase.txPackets; d > 0 {
+				txPps = math.Round(float64(d)/sec*10) / 10
+			}
+		}
+		dropsDelta := max(int64(0), totalDrops-p.timelineBase.drops)
+		dialsDelta := max(int64(0), dials-p.timelineBase.dials)
+		slowDelta := max(int64(0), slows-p.timelineBase.slows)
+
+		sample := TimelineSample{
+			UnixSec:        now.Unix(),
+			RxBytesPerSec:  rxBps,
+			TxBytesPerSec:  txBps,
+			RxPktsPerSec:   rxPps,
+			TxPktsPerSec:   txPps,
+			TunQueueDepth:  depth,
+			TunQueuePeak:   peak,
+			DropsDelta:     dropsDelta,
+			DialsDelta:     dialsDelta,
+			SlowDelta:      slowDelta,
+			ActiveDials:    p.activeDials.Load(),
+			Goroutines:     rt.Goroutines,
+			HeapAllocBytes: rt.HeapAllocBytes,
+		}
+		p.timeline = append(p.timeline, sample)
+		if len(p.timeline) > maxTimelineSamples {
+			p.timeline = p.timeline[len(p.timeline)-maxTimelineSamples:]
+		}
+		p.timelineBase = timelineBaseline{
+			at:        now,
+			rxBytes:   rxBytes,
+			txBytes:   txBytes,
+			rxPackets: rxPkts,
+			txPackets: txPkts,
+			drops:     totalDrops,
+			dials:     dials,
+			slows:     slows,
+		}
+	}
+	out := make([]TimelineSample, len(p.timeline))
+	copy(out, p.timeline)
+	return out
+}
+
+func diagnoseProfiler(snap ProfilerSnapshot) []DiagnosticFinding {
+	findings := make([]DiagnosticFinding, 0, 6)
+
+	// 1. TUN queue drops / congestion
+	tunDrops := snap.TunQueueDropsPerFlow + snap.TunQueueDropsCapacity + snap.TunQueueDropsCoDel
+	sojourn := snap.Stages["tun_queue_sojourn"]
+	qCap := snap.TunQueueCapacity
+	if qCap <= 0 {
+		qCap = 1024
+	}
+	if tunDrops > 0 || sojourn.P95Ms >= 10 {
+		sev := "warn"
+		if snap.TunQueueDropsCapacity > 0 || sojourn.P95Ms >= 25 {
+			sev = "critical"
+		}
+		findings = append(findings, DiagnosticFinding{
+			Severity: sev,
+			Category: "queue",
+			Title:    "TUN 송신 큐 혼잡/드롭 감지",
+			Detail:   fmt.Sprintf("드롭 %d건 (흐름한도 %d · 용량 %d · CoDel %d), 큐 최대 %d/%d, 체류 p95 %.1f ms", tunDrops, snap.TunQueueDropsPerFlow, snap.TunQueueDropsCapacity, snap.TunQueueDropsCoDel, snap.TunQueueMax, qCap, sojourn.P95Ms),
+		})
+	} else if snap.TunQueueMax >= int64(float64(qCap)*0.8) {
+		findings = append(findings, DiagnosticFinding{
+			Severity: "warn",
+			Category: "queue",
+			Title:    "TUN 큐 사용률 80% 초과",
+			Detail:   fmt.Sprintf("최대 큐 깊이 %d/%d (체류 p95 %.1f ms)", snap.TunQueueMax, qCap, sojourn.P95Ms),
+		})
+	}
+
+	// 2. Wi-Fi / WireGuard RX stalls
+	wgGap := snap.Stages["wg_rx_gap"]
+	if wgGap.Count > 0 && (wgGap.P95Ms >= 250 || wgGap.MaxMs >= 1000) {
+		sev := "warn"
+		if wgGap.P95Ms >= 500 || wgGap.MaxMs >= 2000 {
+			sev = "critical"
+		}
+		findings = append(findings, DiagnosticFinding{
+			Severity: sev,
+			Category: "wifi",
+			Title:    "Wi-Fi / WireGuard 수신 스톨 감지",
+			Detail:   fmt.Sprintf("수신 패킷 간격 p95 %.1f ms · 최대 %.1f ms (Wi-Fi 절전·간섭 의심)", wgGap.P95Ms, wgGap.MaxMs),
+		})
+	}
+
+	// 3. TCP/UDP dial failures, saturation, or high latency
+	tcpDial := snap.Stages["tcp_dial"]
+	tcpFails := snap.TCPDialOutcomes.Timeout + snap.TCPDialOutcomes.WaitingTimeout + snap.TCPDialOutcomes.Error
+	if snap.TCPDialLimitDrops > 0 || tcpFails > 0 || (tcpDial.Count > 0 && tcpDial.P95Ms >= 300) {
+		sev := "warn"
+		if snap.TCPDialLimitDrops > 0 || snap.TCPDialOutcomes.Timeout > 0 || snap.TCPDialOutcomes.WaitingTimeout > 0 || tcpDial.P95Ms >= 1000 {
+			sev = "critical"
+		}
+		findings = append(findings, DiagnosticFinding{
+			Severity: sev,
+			Category: "cellular",
+			Title:    "외부 TCP 연결(Dial) 지연 또는 실패",
+			Detail:   fmt.Sprintf("p95 %.1f ms · 최대 %.1f ms · 타임아웃 %d · 대기초과 %d · 오류 %d · 슬롯한도 드롭 %d", tcpDial.P95Ms, tcpDial.MaxMs, snap.TCPDialOutcomes.Timeout, snap.TCPDialOutcomes.WaitingTimeout, snap.TCPDialOutcomes.Error, snap.TCPDialLimitDrops),
+		})
+	}
+
+	// 4. UDP flow drops
+	if snap.UDPFlowDrops > 0 {
+		findings = append(findings, DiagnosticFinding{
+			Severity: "warn",
+			Category: "dials",
+			Title:    "UDP 흐름 한도 초과 드롭 발생",
+			Detail:   fmt.Sprintf("동시 UDP 흐름 한도 초과로 %d건 드롭됨", snap.UDPFlowDrops),
+		})
+	}
+
+	// 5. DNS upstream slowness
+	dnsUp := snap.Stages["dns_upstream"]
+	if dnsUp.Count > 0 && dnsUp.P95Ms >= 200 {
+		sev := "warn"
+		if dnsUp.P95Ms >= 500 {
+			sev = "critical"
+		}
+		findings = append(findings, DiagnosticFinding{
+			Severity: sev,
+			Category: "dns",
+			Title:    "DNS 업스트림 응답 지연",
+			Detail:   fmt.Sprintf("업스트림 질의 %d건 · p50 %.1f ms · p95 %.1f ms · 최대 %.1f ms", dnsUp.Count, dnsUp.P50Ms, dnsUp.P95Ms, dnsUp.MaxMs),
+		})
+	}
+
+	// 6. Memory / GC pressure (critical for iOS 50 MiB / 32 MiB soft limit)
+	if snap.Runtime.MemoryLimitBytes > 0 {
+		ratio := float64(snap.Runtime.HeapInuseBytes) / float64(snap.Runtime.MemoryLimitBytes)
+		if ratio >= 0.75 {
+			sev := "warn"
+			if ratio >= 0.90 {
+				sev = "critical"
+			}
+			findings = append(findings, DiagnosticFinding{
+				Severity: sev,
+				Category: "memory",
+				Title:    "Go 힙 메모리 한도 근접",
+				Detail:   fmt.Sprintf("HeapInuse %.1f MiB / 한도 %.1f MiB (%.0f%%), 고루틴 %d개", float64(snap.Runtime.HeapInuseBytes)/(1024*1024), float64(snap.Runtime.MemoryLimitBytes)/(1024*1024), ratio*100, snap.Runtime.Goroutines),
+			})
+		}
+	}
+	if snap.Runtime.MaxGCPauseMs >= 20 {
+		findings = append(findings, DiagnosticFinding{
+			Severity: "warn",
+			Category: "memory",
+			Title:    "GC 일시정지 지연 감지",
+			Detail:   fmt.Sprintf("최근 GC 최대 일시정지 %.1f ms (최근 %.1f ms, 누적 %d회)", snap.Runtime.MaxGCPauseMs, snap.Runtime.LastGCPauseMs, snap.Runtime.NumGC),
+		})
+	}
+
+	if len(findings) == 0 {
+		findings = append(findings, DiagnosticFinding{
+			Severity: "ok",
+			Category: "overall",
+			Title:    "주요 병목 징후 없음",
+			Detail:   "큐 드롭, Wi-Fi 스톨, Dial 실패 및 메모리 압박 징후가 감지되지 않았습니다.",
+		})
+	}
+	return findings
+}
+
 func (p *latencyProfiler) snapshot() ProfilerSnapshot {
 	if p == nil {
 		return ProfilerSnapshot{
 			Stages:     map[string]StageStats{},
+			Timeline:   []TimelineSample{},
+			Findings:   []DiagnosticFinding{},
 			SlowEvents: []SlowEvent{},
 		}
 	}
+	now := time.Now()
 	p.eventMu.Lock()
 	events := append([]SlowEvent(nil), p.slowEvents...)
 	p.eventMu.Unlock()
@@ -428,11 +856,39 @@ func (p *latencyProfiler) snapshot() ProfilerSnapshot {
 	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
 		events[i], events[j] = events[j], events[i]
 	}
-	uptime := time.Now().Unix() - p.startedUnix.Load()
+	uptime := now.Unix() - p.startedUnix.Load()
 	if uptime < 0 {
 		uptime = 0
 	}
-	return ProfilerSnapshot{
+	rt := readRuntimeStats()
+
+	rxPkts := p.tunRxPackets.Load()
+	rxBytes := p.tunRxBytes.Load()
+	txPkts := p.tunTxPackets.Load()
+	txBytes := p.tunTxBytes.Load()
+	tp := ThroughputStats{
+		TunRxPackets: rxPkts,
+		TunRxBytes:   rxBytes,
+		TunTxPackets: txPkts,
+		TunTxBytes:   txBytes,
+	}
+	if uptime > 0 {
+		sec := float64(uptime)
+		tp.TunRxBytesPerS = math.Round(float64(rxBytes)/sec*10) / 10
+		tp.TunTxBytesPerS = math.Round(float64(txBytes)/sec*10) / 10
+		tp.TunRxPktsPerS = math.Round(float64(rxPkts)/sec*10) / 10
+		tp.TunTxPktsPerS = math.Round(float64(txPkts)/sec*10) / 10
+	}
+
+	dropsPerFlow := p.tunDropsPerFlow.Load()
+	dropsCap := p.tunDropsCapacity.Load()
+	dropsCoDel := p.tunDropsCoDel.Load()
+	udpDrops := p.udpFlowDrops.Load()
+	tcpDialDrops := p.tcpDialLimitDrops.Load()
+	totalDrops := dropsPerFlow + dropsCap + dropsCoDel + udpDrops + tcpDialDrops
+	timeline := p.sampleTimeline(now, rt, totalDrops)
+
+	snap := ProfilerSnapshot{
 		UptimeSeconds: uptime,
 		Stages: map[string]StageStats{
 			"tcp_dial":             p.tcpDial.snapshot(),
@@ -440,17 +896,31 @@ func (p *latencyProfiler) snapshot() ProfilerSnapshot {
 			"tcp_ttfb":             p.tcpTTFB.snapshot(),
 			"relay_upload_write":   p.relayUpload.snapshot(),
 			"relay_download_write": p.relayDownload.snapshot(),
+			"udp_nat_write":        p.udpNATWrite.snapshot(),
+			"dns_upstream":         p.dnsUpstream.snapshot(),
+			"dns_cache":            p.dnsCache.snapshot(),
 			"tun_read_copy":        p.tunRead.snapshot(),
 			"tun_write_inject":     p.tunWrite.snapshot(),
+			"tun_queue_sojourn":    p.tunQueueSojourn.snapshot(),
 			"wg_rx_gap":            p.wgRxGap.snapshot(),
 		},
-		TCPDialOutcomes:  p.tcpOutcomes.snapshot(),
-		UDPDialOutcomes:  p.udpOutcomes.snapshot(),
-		TunQueueDepth:    p.tunQueueDepth.Load(),
-		TunQueueMax:      p.tunQueueMax.Load(),
-		TunQueueCapacity: p.tunQueueCap.Load(),
-		ActiveDials:      p.activeDials.Load(),
-		ActiveDialsMax:   p.activeDialsMax.Load(),
-		SlowEvents:       events,
+		TCPDialOutcomes:       p.tcpOutcomes.snapshot(),
+		UDPDialOutcomes:       p.udpOutcomes.snapshot(),
+		TCPDialLimitDrops:     tcpDialDrops,
+		TunQueueDepth:         p.tunQueueDepth.Load(),
+		TunQueueMax:           p.tunQueueMax.Load(),
+		TunQueueCapacity:      p.tunQueueCap.Load(),
+		TunQueueDropsPerFlow:  dropsPerFlow,
+		TunQueueDropsCapacity: dropsCap,
+		TunQueueDropsCoDel:    dropsCoDel,
+		UDPFlowDrops:          udpDrops,
+		ActiveDials:           p.activeDials.Load(),
+		ActiveDialsMax:        p.activeDialsMax.Load(),
+		Runtime:               rt,
+		Throughput:            tp,
+		Timeline:              timeline,
+		SlowEvents:            events,
 	}
+	snap.Findings = diagnoseProfiler(snap)
+	return snap
 }

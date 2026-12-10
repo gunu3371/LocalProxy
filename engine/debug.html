@@ -24,21 +24,55 @@
 <h2 id="server-title">서버 상태</h2>
 <dl id="summary"><dt>WireGuard</dt><dd>확인 중…</dd></dl>
 </section>
+<section id="dns-section" aria-labelledby="dns-title">
+<h2 id="dns-title">DNS 전달 상태</h2>
+<p id="dns-status" class="hint">상태를 불러오는 중…</p>
+<div id="dns-details" hidden>
+<dl id="dns-summary" class="metrics"></dl>
+<h3 id="dns-query-title">최근 DNS 질의 <span id="dns-query-count"></span></h3>
+<div class="table-scroll dns-scroll" tabindex="0" role="region" aria-labelledby="dns-query-title">
+<table>
+<thead><tr><th scope="col">시각</th><th scope="col">도메인</th><th scope="col">유형</th><th scope="col">응답 코드</th><th scope="col">응답 출처</th><th scope="col">지연 (ms)</th></tr></thead>
+<tbody id="dns-queries"></tbody>
+</table>
+</div>
+</div>
+</section>
 <section aria-labelledby="profiler-title">
-<h2 id="profiler-title">지연 프로파일러</h2>
-<p class="hint">엔진 내부 구간별 지연(p50·p95·p99·최대)과 브라우저↔iPhone Wi-Fi RTT를 분리 측정합니다.</p>
+<h2 id="profiler-title">성능 · 지연 프로파일러</h2>
+<p class="hint">엔진 내부 구간별 지연(최소·평균·p50·p95·p99·최대), 런타임 메모리·GC, 실시간 추이, 병목 진단, Go pprof 및 Wi-Fi RTT를 통합 측정합니다.</p>
 <div class="controls">
 <button id="probe-toggle" type="button">Wi-Fi RTT 프로브 시작</button>
 <button id="cellular-probe" type="button">셀룰러 경로 진단</button>
 <button id="profiler-reset" type="button">프로파일러 초기화</button>
 </div>
-<pre id="cellular-probe-out" hidden></pre>
-<dl id="probe-summary" class="metrics"><dt>Wi-Fi RTT 프로브</dt><dd>대기 중 (200ms 간격 `/api/ping`)</dd></dl>
-<dl id="profiler-summary" class="metrics"><dt>큐 · Dial</dt><dd>불러오는 중…</dd></dl>
-<div class="table-scroll" tabindex="0" role="region" aria-label="구간별 지연 통계 표">
-<table><thead><tr><th scope="col">구간</th><th scope="col">횟수</th><th scope="col">평균</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">최대</th></tr></thead><tbody id="profiler-stages"><tr><td colspan="7">데이터를 불러오는 중…</td></tr></tbody></table>
+<div class="controls pprof-controls">
+<button id="pprof-cpu" type="button">CPU 프로파일 (10초)</button>
+<button id="pprof-heap" type="button">Heap 프로파일</button>
+<button id="pprof-allocs" type="button">Allocs 프로파일</button>
+<button id="pprof-goroutine" type="button">Goroutine 덤프</button>
+<span id="pprof-status" class="hint" role="status" aria-live="polite"></span>
 </div>
+<pre id="cellular-probe-out" hidden></pre>
+<h3>자동 병목 진단</h3>
+<ul id="profiler-findings" class="findings"><li class="finding finding-ok">진단 데이터를 불러오는 중…</li></ul>
+<dl id="probe-summary" class="metrics"><dt>Wi-Fi RTT 프로브</dt><dd>대기 중 (200ms 간격 `/api/ping`)</dd></dl>
+<dl id="runtime-summary" class="metrics"><dt>런타임 · 메모리 · 처리량</dt><dd>불러오는 중…</dd></dl>
+<dl id="profiler-summary" class="metrics"><dt>TUN 큐 · 드롭 · Dial</dt><dd>불러오는 중…</dd></dl>
+<h3>실시간 추이 <span id="timeline-count"></span></h3>
+<div id="profiler-charts" class="chart-grid" aria-label="실시간 성능 추이 그래프"></div>
+<h3>구간별 지연 통계</h3>
+<div class="table-scroll" tabindex="0" role="region" aria-label="구간별 지연 통계 표">
+<table><thead><tr><th scope="col">구간</th><th scope="col">횟수</th><th scope="col">최소</th><th scope="col">평균</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">p99</th><th scope="col">최대</th></tr></thead><tbody id="profiler-stages"><tr><td colspan="8">데이터를 불러오는 중…</td></tr></tbody></table>
+</div>
+<div class="section-head">
 <h3>느린 이벤트 · 스톨 <span id="slow-count"></span></h3>
+<label for="slow-filter">구간 필터
+<select id="slow-filter">
+<option value="">전체 구간</option>
+</select>
+</label>
+</div>
 <div class="table-scroll" tabindex="0" role="region" aria-label="느린 이벤트 표">
 <table><thead><tr><th scope="col">시각</th><th scope="col">구간</th><th scope="col">대상</th><th scope="col">지연</th><th scope="col">상세</th></tr></thead><tbody id="slow-events"><tr><td colspan="5">기록된 지연 이벤트가 없습니다.</td></tr></tbody></table>
 </div>

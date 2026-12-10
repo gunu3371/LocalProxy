@@ -39,7 +39,7 @@ func (e *appleEndpoint) DstIP() netip.Addr { return e.AddrPort.Addr() }
 func (e *appleEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 type appleWireGuardBind struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	ipv4 *net.UDPConn
 	ipv6 *net.UDPConn
 }
@@ -103,6 +103,10 @@ func listenAppleUDP(network string, port int) (*net.UDPConn, int, error) {
 }
 
 func (b *appleWireGuardBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
+	return b.open(uport, listenAppleUDP)
+}
+
+func (b *appleWireGuardBind) open(uport uint16, listen func(string, int) (*net.UDPConn, int, error)) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.ipv4 != nil || b.ipv6 != nil {
@@ -112,23 +116,25 @@ func (b *appleWireGuardBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, err
 	var v4conn, v6conn *net.UDPConn
 	var port int
 	var err error
-	for tries := 0; tries < 10; tries++ {
+	const maxAttempts = 10
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		port = int(uport)
-		v4conn, port, err = listenAppleUDP("udp4", port)
-		if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
+		var v4port, v6port int
+		v4conn, v4port, err = listen("udp4", port)
+		if err == nil {
+			port = v4port
+		} else if !errors.Is(err, syscall.EAFNOSUPPORT) {
 			return nil, 0, err
 		}
-		v6conn, port, err = listenAppleUDP("udp6", port)
-		if uport == 0 && errors.Is(err, syscall.EADDRINUSE) {
+		v6conn, v6port, err = listen("udp6", port)
+		if err == nil {
+			port = v6port
+		} else if !errors.Is(err, syscall.EAFNOSUPPORT) {
 			if v4conn != nil {
 				v4conn.Close()
-				v4conn = nil
 			}
-			continue
-		}
-		if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
-			if v4conn != nil {
-				v4conn.Close()
+			if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && attempt < maxAttempts {
+				continue
 			}
 			return nil, 0, err
 		}
@@ -188,14 +194,14 @@ func (b *appleWireGuardBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
-	b.mu.Lock()
+	b.mu.RLock()
 	var c *net.UDPConn
 	if ae.Addr().Is6() {
 		c = b.ipv6
 	} else {
 		c = b.ipv4
 	}
-	b.mu.Unlock()
+	b.mu.RUnlock()
 	if c == nil {
 		return syscall.EAFNOSUPPORT
 	}

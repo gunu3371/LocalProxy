@@ -22,17 +22,23 @@ const STAGE_LABELS = [
   ['tcp_dial', 'TCP 외부 연결 (Dial)'],
   ['udp_dial', 'UDP 외부 연결 (Dial)'],
   ['tcp_ttfb', 'TCP 첫 응답 (TTFB)'],
-  ['relay_upload_write', '업로드 쓰기 (셀룰러/출구)'],
-  ['relay_download_write', '다운로드 쓰기 (gVisor/Wi-Fi)'],
+  ['dns_upstream', 'DNS 업스트림 질의'],
+  ['dns_cache', 'DNS 캐시 응답'],
+  ['relay_upload_write', 'TCP 업로드 쓰기 (출구)'],
+  ['relay_download_write', 'TCP 다운로드 쓰기 (gVisor/Wi-Fi)'],
+  ['udp_nat_write', 'UDP NAT 송신 쓰기'],
   ['wg_rx_gap', 'WireGuard 수신 간격 (Wi-Fi 스톨)'],
+  ['tun_queue_sojourn', 'TUN 큐 체류 (CoDel)'],
   ['tun_read_copy', 'TUN 읽기 복사'],
   ['tun_write_inject', 'TUN 쓰기 주입']
 ];
 const STAGE_WARN_MS = {
   tcp_dial: 300, udp_dial: 200, tcp_ttfb: 500,
-  relay_upload_write: 100, relay_download_write: 100,
-  wg_rx_gap: 250, tun_read_copy: 5, tun_write_inject: 5
+  dns_upstream: 200, dns_cache: 5,
+  relay_upload_write: 100, relay_download_write: 100, udp_nat_write: 100,
+  wg_rx_gap: 250, tun_queue_sojourn: 5, tun_read_copy: 5, tun_write_inject: 5
 };
+let lastSlowEvents = [];
 function formatMs(v) {
   if (!Number.isFinite(v) || v <= 0) return '—';
   return v < 1 ? `${(v * 1000).toFixed(0)} µs` : `${v.toFixed(v >= 100 ? 0 : 1)} ms`;
@@ -92,27 +98,201 @@ function setProbe(active) {
     renderProbe();
   }
 }
-function renderProfiler(prof) {
-  const sum = $('profiler-summary'); sum.replaceChildren();
-  const add = (k, v, warn = false) => {
-    const dt = document.createElement('dt'), dd = document.createElement('dd');
-    dt.textContent = k; dd.textContent = v; if (warn) dd.className = 'warn';
-    sum.append(dt, dd);
+function renderFindings(findings) {
+  const list = $('profiler-findings'); list.replaceChildren();
+  const items = findings && findings.length ? findings : [{ severity: 'ok', title: '진단 데이터 없음', detail: '프로파일러 응답을 기다리는 중입니다.' }];
+  for (const f of items) {
+    const li = document.createElement('li');
+    const sev = ['ok', 'warn', 'critical'].includes(f.severity) ? f.severity : 'ok';
+    li.className = `finding finding-${sev}`;
+    const strong = document.createElement('strong');
+    strong.textContent = f.title || '진단';
+    const span = document.createElement('span');
+    span.textContent = f.detail || '';
+    li.append(strong, span);
+    list.append(li);
+  }
+}
+function sparklineCard(title, latestText, seriesA, seriesB, legendText, formatMax) {
+  const card = document.createElement('div');
+  card.className = 'chart-card';
+  const head = document.createElement('div');
+  head.className = 'chart-head';
+  const t = document.createElement('span'); t.className = 'chart-title'; t.textContent = title;
+  const v = document.createElement('span'); v.className = 'chart-val'; v.textContent = latestText;
+  head.append(t, v);
+  card.append(head);
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 240 64');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('class', 'chart-svg');
+  const axis = document.createElementNS(ns, 'line');
+  axis.setAttribute('x1', '0'); axis.setAttribute('y1', '63');
+  axis.setAttribute('x2', '240'); axis.setAttribute('y2', '63');
+  axis.setAttribute('class', 'chart-axis');
+  svg.append(axis);
+
+  const all = [...seriesA, ...(seriesB || [])].filter(n => Number.isFinite(n));
+  const peak = Math.max(1, ...all);
+  const toPoints = vals => {
+    if (!vals || !vals.length) return '';
+    if (vals.length === 1) {
+      const y = 60 - (Math.max(0, vals[0]) / peak) * 56;
+      return `0,${y.toFixed(1)} 240,${y.toFixed(1)}`;
+    }
+    return vals.map((val, i) => {
+      const x = (i / (vals.length - 1)) * 240;
+      const y = 60 - (Math.max(0, val) / peak) * 56;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
   };
-  if (!prof) {
-    add('프로파일러', '데이터 없음');
-    empty($('profiler-stages'), 7, '프로파일러 데이터가 없습니다.');
-    empty($('slow-events'), 5, '기록된 지연 이벤트가 없습니다.');
+  if (seriesA.length) {
+    const pA = document.createElementNS(ns, 'polyline');
+    pA.setAttribute('points', toPoints(seriesA));
+    pA.setAttribute('class', 'chart-line-a');
+    svg.append(pA);
+  }
+  if (seriesB && seriesB.length) {
+    const pB = document.createElementNS(ns, 'polyline');
+    pB.setAttribute('points', toPoints(seriesB));
+    pB.setAttribute('class', 'chart-line-b');
+    svg.append(pB);
+  }
+  card.append(svg);
+
+  const leg = document.createElement('div');
+  leg.className = 'chart-legend';
+  const left = document.createElement('span'); left.textContent = legendText;
+  const right = document.createElement('span'); right.textContent = `최대 ${formatMax(all.length ? Math.max(...all) : 0)}`;
+  leg.append(left, right);
+  card.append(leg);
+  return card;
+}
+function renderCharts(timeline) {
+  const host = $('profiler-charts'); host.replaceChildren();
+  const samples = timeline || [];
+  $('timeline-count').textContent = `(${samples.length}샘플)`;
+  if (!samples.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = '시계열 샘플을 수집하는 중입니다…';
+    host.append(p);
     return;
   }
+  const last = samples[samples.length - 1];
+  host.append(
+    sparklineCard(
+      'TUN 처리량 (실선 Rx · 점선 Tx)',
+      `${bytes(last.rxBytesPerSec)}/s · ${bytes(last.txBytesPerSec)}/s`,
+      samples.map(s => s.rxBytesPerSec || 0),
+      samples.map(s => s.txBytesPerSec || 0),
+      '최근 60샘플',
+      v => `${bytes(v)}/s`
+    ),
+    sparklineCard(
+      'TUN 큐 피크 · 깊이',
+      `${last.tunQueueDepth || 0} (피크 ${last.tunQueuePeak || 0})`,
+      samples.map(s => s.tunQueuePeak || 0),
+      samples.map(s => s.tunQueueDepth || 0),
+      '실선 피크 · 점선 현재',
+      v => `${Math.round(v)} pkts`
+    ),
+    sparklineCard(
+      'Go 힙 할당 메모리',
+      bytes(last.heapAllocBytes || 0),
+      samples.map(s => s.heapAllocBytes || 0),
+      null,
+      'HeapAlloc',
+      v => bytes(v)
+    ),
+    sparklineCard(
+      '활성 고루틴 수',
+      `${last.goroutines || 0}개`,
+      samples.map(s => s.goroutines || 0),
+      null,
+      'runtime.NumGoroutine',
+      v => `${Math.round(v)}개`
+    )
+  );
+}
+function renderSlowEvents(events) {
+  lastSlowEvents = events || [];
+  const filter = $('slow-filter');
+  const prevVal = filter.value;
+  const stagesSeen = [...new Set(lastSlowEvents.map(e => e.stage).filter(Boolean))];
+  filter.replaceChildren();
+  const allOpt = document.createElement('option');
+  allOpt.value = ''; allOpt.textContent = `전체 구간 (${lastSlowEvents.length})`;
+  filter.append(allOpt);
+  for (const st of stagesSeen) {
+    const opt = document.createElement('option');
+    opt.value = st;
+    opt.textContent = st;
+    filter.append(opt);
+  }
+  filter.value = stagesSeen.includes(prevVal) ? prevVal : '';
+
+  const active = filter.value;
+  const visible = active ? lastSlowEvents.filter(e => e.stage === active) : lastSlowEvents;
+  const evBody = $('slow-events'); evBody.replaceChildren();
+  for (const ev of visible) {
+    const dur = document.createElement('span');
+    dur.textContent = formatMs(ev.durationMs);
+    dur.className = 'warn';
+    evBody.append(row([ev.time || '—', ev.stage || '—', ev.target || '—', dur, ev.detail || '—']));
+  }
+  if (!visible.length) empty(evBody, 5, '기록된 지연 이벤트가 없습니다.');
+  $('slow-count').textContent = active ? `(${visible.length}/${lastSlowEvents.length})` : `(${lastSlowEvents.length})`;
+}
+function renderProfiler(prof) {
+  const sum = $('profiler-summary'); sum.replaceChildren();
+  const rtSum = $('runtime-summary'); rtSum.replaceChildren();
+  const addTo = (dl, k, v, warn = false) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v; if (warn) dd.className = 'warn';
+    dl.append(dt, dd);
+  };
+  if (!prof) {
+    addTo(rtSum, '런타임', '데이터 없음');
+    addTo(sum, '프로파일러', '데이터 없음');
+    renderFindings([]);
+    renderCharts([]);
+    empty($('profiler-stages'), 8, '프로파일러 데이터가 없습니다.');
+    renderSlowEvents([]);
+    return;
+  }
+  renderFindings(prof.findings);
+
+  const rt = prof.runtime || {};
+  const tp = prof.throughput || {};
+  const memLimit = rt.memoryLimitBytes || 0;
+  const memPct = memLimit > 0 ? ((rt.heapInuseBytes || 0) / memLimit) * 100 : 0;
+  const memLimitText = memLimit > 0 ? ` / 한도 ${bytes(memLimit)} (${memPct.toFixed(0)}%)` : '';
+  addTo(rtSum, 'Go 힙 메모리 (Alloc / Inuse)', `${bytes(rt.heapAllocBytes || 0)} / ${bytes(rt.heapInuseBytes || 0)}${memLimitText} · Sys ${bytes(rt.sysBytes || 0)}`, memLimit > 0 && memPct >= 75);
+  addTo(rtSum, '고루틴 · 힙 객체', `${(rt.goroutines || 0).toLocaleString('ko-KR')}개 · ${(rt.heapObjects || 0).toLocaleString('ko-KR')}객체`);
+  addTo(rtSum, 'GC 통계', `누적 ${rt.numGC || 0}회 · 최근 ${formatMs(rt.lastGCPauseMs)} · 최대 ${formatMs(rt.maxGCPauseMs)} · 합계 ${formatMs(rt.gcPauseTotalMs)}`, (rt.maxGCPauseMs || 0) >= 20);
+  addTo(rtSum, 'TUN 평균 처리량 (Rx / Tx)', `${bytes(tp.tunRxBytesPerSec || 0)}/s (${(tp.tunRxPktsPerSec || 0).toFixed(1)} pps) / ${bytes(tp.tunTxBytesPerSec || 0)}/s (${(tp.tunTxPktsPerSec || 0).toFixed(1)} pps)`);
+  addTo(rtSum, 'TUN 누적 전송량 (Rx / Tx)', `${bytes(tp.tunRxBytes || 0)} (${(tp.tunRxPackets || 0).toLocaleString('ko-KR')} pkts) / ${bytes(tp.tunTxBytes || 0)} (${(tp.tunTxPackets || 0).toLocaleString('ko-KR')} pkts)`);
+
   const qCap = prof.tunQueueCapacity || 1024;
-  add('측정 경과', `${prof.uptimeSeconds || 0}초`);
-  add('TUN 큐 깊이 (현재 / 최대)', `${prof.tunQueueDepth || 0} / ${prof.tunQueueMax || 0} (용량 ${qCap})`, (prof.tunQueueMax || 0) >= qCap * 0.8);
-  add('동시 Dial (현재 / 최대)', `${prof.activeDials || 0} / ${prof.activeDialsMax || 0}`);
+  addTo(sum, '측정 경과', `${prof.uptimeSeconds || 0}초`);
+  addTo(sum, 'TUN 큐 깊이 (현재 / 최대)', `${prof.tunQueueDepth || 0} / ${prof.tunQueueMax || 0} (용량 ${qCap})`, (prof.tunQueueMax || 0) >= qCap * 0.8);
+  const perFlowDrops = prof.tunQueueDropsPerFlow ?? 0;
+  const capacityDrops = prof.tunQueueDropsCapacity ?? 0;
+  const coDelDrops = prof.tunQueueDropsCoDel ?? 0;
+  addTo(sum, 'TUN 큐 드롭', `흐름별 한도 ${perFlowDrops} · 전체 용량 ${capacityDrops} · CoDel ${coDelDrops}`, perFlowDrops > 0 || capacityDrops > 0 || coDelDrops > 0);
+  const udpFlowDrops = prof.udpFlowDrops ?? 0;
+  const tcpDialDrops = prof.tcpDialLimitDrops ?? 0;
+  addTo(sum, '흐름/슬롯 한도 드롭', `TCP Dial 슬롯 초과 ${tcpDialDrops.toLocaleString('ko-KR')} · UDP 흐름 초과 ${udpFlowDrops.toLocaleString('ko-KR')}`, udpFlowDrops > 0 || tcpDialDrops > 0);
+  addTo(sum, '동시 Dial (현재 / 최대)', `${prof.activeDials || 0} / ${prof.activeDialsMax || 0}`);
   const t = prof.tcpDialOutcomes || {};
   const u = prof.udpDialOutcomes || {};
-  add('TCP Dial 결과', `성공 ${t.ok || 0} · 타임아웃 ${t.timeout || 0} · 대기초과 ${t.waitingTimeout || 0} · 사설차단 ${t.nonPublic || 0} · 오류 ${t.error || 0}`, (t.timeout || 0) + (t.waitingTimeout || 0) > 0);
-  add('UDP Dial 결과', `성공 ${u.ok || 0} · 타임아웃 ${u.timeout || 0} · 대기초과 ${u.waitingTimeout || 0} · 사설차단 ${u.nonPublic || 0} · 오류 ${u.error || 0}`, (u.timeout || 0) + (u.waitingTimeout || 0) > 0);
+  addTo(sum, 'TCP Dial 결과', `성공 ${t.ok || 0} · 타임아웃 ${t.timeout || 0} · 대기초과 ${t.waitingTimeout || 0} · 사설차단 ${t.nonPublic || 0} · 오류 ${t.error || 0}`, (t.timeout || 0) + (t.waitingTimeout || 0) > 0);
+  addTo(sum, 'UDP Dial 결과', `성공 ${u.ok || 0} · 타임아웃 ${u.timeout || 0} · 대기초과 ${u.waitingTimeout || 0} · 사설차단 ${u.nonPublic || 0} · 오류 ${u.error || 0}`, (u.timeout || 0) + (u.waitingTimeout || 0) > 0);
+
+  renderCharts(prof.timeline);
 
   const stageBody = $('profiler-stages'); stageBody.replaceChildren();
   const stages = prof.stages || {};
@@ -128,6 +308,7 @@ function renderProfiler(prof) {
     stageBody.append(row([
       label,
       (s.count || 0).toLocaleString('ko-KR'),
+      formatMs(s.minMs),
       formatMs(s.avgMs),
       formatMs(s.p50Ms),
       p95Cell,
@@ -136,16 +317,7 @@ function renderProfiler(prof) {
     ]));
   }
 
-  const events = prof.slowEvents || [];
-  const evBody = $('slow-events'); evBody.replaceChildren();
-  for (const ev of events) {
-    const dur = document.createElement('span');
-    dur.textContent = formatMs(ev.durationMs);
-    dur.className = 'warn';
-    evBody.append(row([ev.time || '—', ev.stage || '—', ev.target || '—', dur, ev.detail || '—']));
-  }
-  if (!events.length) empty(evBody, 5, '기록된 지연 이벤트가 없습니다.');
-  $('slow-count').textContent = `(${events.length})`;
+  renderSlowEvents(prof.slowEvents || []);
 }
 function notice(message, error = false, announce = false) {
   $('notice').textContent = message;
@@ -184,20 +356,71 @@ function row(values) {
 function empty(body, columns, message) {
   const tr = row([message]); tr.firstChild.colSpan = columns; body.replaceChildren(tr);
 }
+function renderDNS(dns) {
+  const enabled = Boolean(dns && dns.mode !== 'off');
+  $('dns-details').hidden = !enabled;
+  $('dns-status').hidden = enabled;
+  if (!enabled) {
+    $('dns-status').textContent = '비활성 · 클라이언트 DNS 사용';
+    return;
+  }
+
+  const mode = { doh: 'DoH', dot: 'DoT', plain: '평문' }[dns.mode] ?? dns.mode;
+  const hitRate = dns.queries ? dns.cacheHits / dns.queries * 100 : 0;
+  const summary = $('dns-summary');
+  summary.replaceChildren();
+  for (const [label, value] of [
+    ['전달 방식', mode],
+    ['업스트림 주소', dns.endpoint || '—'],
+    ['총 질의', dns.queries],
+    ['캐시 적중', `${dns.cacheHits}회 (${hitRate.toFixed(1)}%)`],
+    ['오류', dns.errors],
+    ['캐시 항목', dns.cacheEntries],
+    ['호스트 매핑', dns.hostMappings]
+  ]) {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label; dd.textContent = value; summary.append(dt, dd);
+  }
+
+  const recent = dns.recentQueries ?? [];
+  const visible = recent.slice(0, 20);
+  $('dns-query-count').textContent = `(${recent.length}개 중 ${visible.length}개 표시)`;
+  const body = $('dns-queries');
+  if (!visible.length) {
+    empty(body, 6, '기록된 DNS 질의가 없습니다.');
+    return;
+  }
+  body.replaceChildren(...visible.map(query => row([
+    new Date(query.timestamp * 1000).toLocaleTimeString('ko-KR'),
+    query.domain, query.type, query.rcode,
+    query.cached ? '캐시' : '업스트림', query.latencyMs
+  ])));
+}
 function render(data) {
   const now = performance.now();
   const peers = parsePeers(data.wireguard || '');
   const summary = $('summary'); summary.replaceChildren();
   const port = (data.wireguard || '').match(/^listen_port=(\d+)$/m)?.[1];
-  for (const [label, value] of [
+  const statusRows = [
     ['WireGuard', data.wireguardRunning ? '실행 중' : '중지됨'],
     ['WireGuard 포트', port ? `UDP ${port}` : '—'],
-    ['MTU', data.diagnostics.mtu || '—'],
-    ['웹 진단 실행 시간', `${data.diagnostics.debugUptimeSeconds}초`]
-  ]) {
-    const dt = document.createElement('dt'), dd = document.createElement('dd');
-    dt.textContent = label; dd.textContent = value; summary.append(dt, dd);
+    ['인터넷 출구', data.cellularOnly ? '셀룰러 전용' : '자동'],
+    ['MTU', data.diagnostics?.mtu || '—'],
+    ['웹 진단 실행 시간', `${data.diagnostics?.debugUptimeSeconds ?? 0}초`]
+  ];
+  if (Number.isFinite(data.sessionBytes)) {
+    statusRows.push(['세션 데이터 사용량', bytes(data.sessionBytes)]);
   }
+  if (typeof data.dataCapReached === 'boolean') {
+    statusRows.push(['세션 데이터 한도', data.dataCapReached ? '도달' : '미도달', data.dataCapReached]);
+  }
+  for (const [label, value, warn] of statusRows) {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label; dd.textContent = value;
+    if (warn) dd.className = 'warn';
+    summary.append(dt, dd);
+  }
+  renderDNS(data.dns);
   const body = $('peers'); body.replaceChildren();
   const elapsed = previous && previous.session === data.session ? (now - previous.time) / 1000 : 0;
   for (const peer of peers) {
@@ -279,6 +502,30 @@ $('profiler-reset').addEventListener('click', async () => {
     refresh(true);
   } catch (error) { notice(error.message, true); }
 });
+$('slow-filter').addEventListener('change', () => renderSlowEvents(lastSlowEvents));
+async function downloadPprof(path, filename, btn, label, timeoutMs = 15000) {
+  if (!token) return;
+  const status = $('pprof-status');
+  btn.disabled = true;
+  status.textContent = `${label} 수집 중…`;
+  try {
+    const res = await fetch(path, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) throw new Error(`${label} 실패 (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = `${filename} 저장 완료 (${bytes(blob.size)})`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('pprof-cpu').addEventListener('click', () => downloadPprof('/api/pprof/cpu?seconds=10', 'localproxy-cpu.pb.gz', $('pprof-cpu'), 'CPU 프로파일 (10초)', 25000));
+$('pprof-heap').addEventListener('click', () => downloadPprof('/api/pprof/heap?gc=1', 'localproxy-heap.pb.gz', $('pprof-heap'), 'Heap 프로파일'));
+$('pprof-allocs').addEventListener('click', () => downloadPprof('/api/pprof/allocs', 'localproxy-allocs.pb.gz', $('pprof-allocs'), 'Allocs 프로파일'));
+$('pprof-goroutine').addEventListener('click', () => downloadPprof('/api/pprof/goroutine?debug=1', 'localproxy-goroutine.txt', $('pprof-goroutine'), 'Goroutine 덤프'));
 document.addEventListener('visibilitychange', () => document.hidden ? clearTimeout(timer) : refresh());
 $('download').addEventListener('click', async () => {
   $('download').disabled = true;

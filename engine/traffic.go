@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const trafficMaxRows = 4096
+
 type TrafficRecord struct {
 	ClientKey  string `json:"clientKey"`
 	Host       string `json:"host"`
@@ -52,6 +54,7 @@ type trafficStore struct {
 	path       string
 	rows       map[string]TrafficRecord
 	dirty      bool
+	version    uint64
 	stopSaving chan struct{}
 	savingDone chan struct{}
 }
@@ -71,6 +74,9 @@ func openTraffic(path string) (*trafficStore, error) {
 		} else if !os.IsNotExist(e) {
 			return nil, e
 		}
+	}
+	if s.evictOldRows() {
+		s.modified()
 	}
 	return s, nil
 }
@@ -120,7 +126,9 @@ func (s *trafficStore) counter(client, host string) *trafficCounter {
 		return nil
 	}
 	c := &trafficCounter{client: client, host: host}
+	s.mu.Lock()
 	s.pending.Store(c, struct{}{})
+	s.mu.Unlock()
 	return c
 }
 func (s *trafficStore) add(client, host string, up, down int64) {
@@ -131,6 +139,7 @@ func (s *trafficStore) add(client, host string, up, down int64) {
 
 // Caller holds mu; packet writers only touch atomic counters.
 func (s *trafficStore) drain() {
+	changed := false
 	s.pending.Range(func(key, _ any) bool {
 		c := key.(*trafficCounter)
 		// Observe release before draining to avoid losing a concurrent final write.
@@ -143,34 +152,121 @@ func (s *trafficStore) drain() {
 		}
 		rowKey := c.client + "\x00" + c.host
 		r := s.rows[rowKey]
+		first, last := c.first.Load(), c.last.Load()
+		if last == 0 {
+			last = time.Now().Unix()
+		}
+		if first == 0 {
+			first = last
+		}
 		if r.ClientKey == "" {
 			r.ClientKey = c.client
 			r.Host = c.host
-			r.FirstSeen = c.first.Load()
+			r.FirstSeen = first
 		}
-		if first := c.first.Load(); first < r.FirstSeen {
+		if first < r.FirstSeen {
 			r.FirstSeen = first
 		}
 		r.Uploaded += up
 		r.Downloaded += down
-		if last := c.last.Load(); last > r.LastSeen {
+		if last > r.LastSeen {
 			r.LastSeen = last
 		}
 		s.rows[rowKey] = r
-		s.dirty = true
-		s.cache = nil
+		changed = true
 		return true
 	})
+	if s.evictOldRows() || changed {
+		s.modified()
+	}
 }
-func (s *trafficStore) snapshot() []TrafficRecord {
+
+// Caller holds mu.
+func (s *trafficStore) evictOldRows() bool {
+	if len(s.rows) <= trafficMaxRows {
+		return false
+	}
+	keys := make([]string, 0, len(s.rows))
+	for key := range s.rows {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := s.rows[keys[i]], s.rows[keys[j]]
+		if a.LastSeen == b.LastSeen {
+			return keys[i] < keys[j]
+		}
+		return a.LastSeen < b.LastSeen
+	})
+	for _, key := range keys[:len(keys)-trafficMaxRows] {
+		delete(s.rows, key)
+	}
+	return true
+}
+
+func (s *trafficStore) modified() {
+	s.version++
+	s.cache = nil
+	s.dirty = true
+}
+
+func (s *trafficStore) versionNum() uint64 {
 	if s == nil {
-		return []TrafficRecord{}
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drain()
+	return s.version
+}
+
+func (s *trafficStore) clear(clientKey string) error {
+	return s.deleteMatching(func(key string) bool { return clientKey == "" || key == clientKey }, false)
+}
+
+func (s *trafficStore) prune(keepKeys map[string]bool) error {
+	return s.deleteMatching(func(key string) bool { return !keepKeys[key] }, true)
+}
+
+func (s *trafficStore) deleteMatching(matches func(string) bool, detach bool) error {
+	s.mu.Lock()
+	for key, row := range s.rows {
+		if matches(row.ClientKey) {
+			delete(s.rows, key)
+		}
+	}
+	s.pending.Range(func(key, _ any) bool {
+		c := key.(*trafficCounter)
+		if matches(c.client) {
+			if detach || c.released.Load() {
+				s.pending.Delete(key)
+			} else {
+				c.first.Store(0)
+				c.last.Store(0)
+				c.uploaded.Swap(0)
+				c.downloaded.Swap(0)
+			}
+		}
+		return true
+	})
+	s.modified()
+	s.mu.Unlock()
+	return s.flush()
+}
+
+func (s *trafficStore) snapshot() []TrafficRecord {
+	rows, _ := s.snapshotWithVersion()
+	return rows
+}
+
+func (s *trafficStore) snapshotWithVersion() ([]TrafficRecord, uint64) {
+	if s == nil {
+		return []TrafficRecord{}, 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.drain()
 	if s.cache != nil {
-		return append([]TrafficRecord{}, s.cache...)
+		return append([]TrafficRecord{}, s.cache...), s.version
 	}
 	r := make([]TrafficRecord, 0, len(s.rows))
 	for _, v := range s.rows {
@@ -178,7 +274,7 @@ func (s *trafficStore) snapshot() []TrafficRecord {
 	}
 	sort.Slice(r, func(i, j int) bool { return r[i].Uploaded+r[i].Downloaded > r[j].Uploaded+r[j].Downloaded })
 	s.cache = r
-	return append([]TrafficRecord{}, r...)
+	return append([]TrafficRecord{}, r...), s.version
 }
 func (s *trafficStore) flush() (err error) {
 	if s == nil || s.path == "" {
@@ -241,5 +337,38 @@ func (s *service) meterHost(clientIP, host string) (func(int64, int64), func()) 
 	key := s.peerIdentities[clientIP]
 	s.mu.Unlock()
 	counter := s.history.counter(key, host)
-	return counter.add, counter.release
+	return func(tx, rx int64) {
+		counter.add(tx, rx)
+		if tx > 0 || rx > 0 {
+			total := s.sessionBytes.Add(uint64(max(tx, 0)) + uint64(max(rx, 0)))
+			s.checkDataCap(total)
+		}
+	}, counter.release
+}
+
+func (s *service) checkDataCap(total uint64) {
+	if capBytes := s.dataCapBytes.Load(); capBytes == 0 || total < capBytes || s.dataCapReached.Load() {
+		return
+	}
+
+	// Recheck the limit while serialized with live configuration updates.
+	s.dataCapMu.Lock()
+	capBytes := s.dataCapBytes.Load()
+	total = s.sessionBytes.Load()
+	reached := capBytes > 0 && total >= capBytes && s.dataCapReached.CompareAndSwap(false, true)
+	s.dataCapMu.Unlock()
+	if !reached {
+		return
+	}
+
+	logf("WireGuard session data cap reached (%d/%d bytes); stopping WireGuard", total, capBytes)
+	// WireGuard waits for gateway workers during shutdown, including relays
+	// that can call this method.
+	go func() {
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
+		if current == s && s.wg != nil && s.dataCapReached.Load() {
+			s.stopWireGuard()
+		}
+	}()
 }

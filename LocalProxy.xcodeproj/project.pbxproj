@@ -109,6 +109,17 @@
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
+		<key>33D9E41F8AE9A5F600761185</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>App/LocalProxyIntents.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
 		<key>A4517F0D96D7D249EB781B6D</key>
 		<dict>
 			<key>isa</key>
@@ -174,6 +185,13 @@
 			<key>fileRef</key>
 			<string>E27FBB5526F485AAD18139BB</string>
 		</dict>
+		<key>6FC2884BD16D06B16105CA28</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>33D9E41F8AE9A5F600761185</string>
+		</dict>
 		<key>385698B33425D05E79331B97</key>
 		<dict>
 			<key>isa</key>
@@ -220,6 +238,7 @@
 				<string>B78433B67A8C358EC857A200</string>
 				<string>C7FBDFB3E06E5D0CE895BE6B</string>
 				<string>202E35BACF24152B991503F9</string>
+				<string>6FC2884BD16D06B16105CA28</string>
 				<string>385698B33425D05E79331B97</string>
 				<string>AEFD1F674854A67B78468F5F</string>
 				<string>3C7E76BC914B3528BC567342</string>
@@ -249,6 +268,37 @@
 			<key>runOnlyForDeploymentPostprocessing</key>
 			<integer>0</integer>
 		</dict>
+		<key>CB1DDF1B33FBB2DB8CD705A9</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXShellScriptBuildPhase</string>
+			<key>buildActionMask</key>
+			<integer>2147483647</integer>
+			<key>files</key>
+			<array/>
+			<key>inputPaths</key>
+			<array>
+				<string>$(SRCROOT)/Config/App-Info.plist</string>
+			</array>
+			<key>outputPaths</key>
+			<array>
+				<string>$(DERIVED_FILE_DIR)/LocalProxy-App-Info.plist</string>
+			</array>
+			<key>name</key>
+			<string>Register LocalProxy URL scheme</string>
+			<key>runOnlyForDeploymentPostprocessing</key>
+			<integer>0</integer>
+			<key>shellPath</key>
+			<string>/bin/sh</string>
+			<key>shellScript</key>
+			<string>set -eu
+cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleURLTypes array' \
+    -c 'Add :CFBundleURLTypes:0 dict' \
+    -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array' \
+    -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string localproxy' "$SCRIPT_OUTPUT_FILE_0"
+</string>
+		</dict>
 		<key>B1AC1E3053F9EE1C8CA31750</key>
 		<dict>
 			<key>isa</key>
@@ -274,7 +324,7 @@
 				<key>SWIFT_OBJC_BRIDGING_HEADER</key>
 				<string>Shared/Engine.h</string>
 				<key>INFOPLIST_FILE</key>
-				<string>Config/App-Info.plist</string>
+				<string>$(DERIVED_FILE_DIR)/LocalProxy-App-Info.plist</string>
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CODE_SIGN_ENTITLEMENTS</key>
@@ -323,7 +373,7 @@
 				<key>SWIFT_OBJC_BRIDGING_HEADER</key>
 				<string>Shared/Engine.h</string>
 				<key>INFOPLIST_FILE</key>
-				<string>Config/App-Info.plist</string>
+				<string>$(DERIVED_FILE_DIR)/LocalProxy-App-Info.plist</string>
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CODE_SIGN_ENTITLEMENTS</key>
@@ -369,6 +419,7 @@
 			<string>8BA0B01B6AFCE06DC9E5CE91</string>
 			<key>buildPhases</key>
 			<array>
+				<string>CB1DDF1B33FBB2DB8CD705A9</string>
 				<string>2B8C814A15154E987A94F011</string>
 				<string>0B65DC105B6DDC0A85C639F2</string>
 				<string>CFFF27C96089B93150F3553B</string>
@@ -931,6 +982,7 @@
 				<string>696126B6EFE424C167C72785</string>
 				<string>C125CD6FD6C744B3771F66D7</string>
 				<string>E27FBB5526F485AAD18139BB</string>
+				<string>33D9E41F8AE9A5F600761185</string>
 				<string>97FC5441CCF0FDCFBAFD27B4</string>
 				<string>A78D6EAF08882D07996C1B88</string>
 				<string>A4517F0D96D7D249EB781B6D</string>

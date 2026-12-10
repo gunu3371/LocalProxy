@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,9 +128,8 @@ func TestWireGuardDNSForwarding(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
-	off := false
 	config := Config{
-		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort, EnableSOCKS: &off,
+		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: upstream.Addr().String()},
 	}
 	if err := start(config); err != nil {
@@ -139,12 +139,6 @@ func TestWireGuardDNSForwarding(t *testing.T) {
 	if err := current.configure(config); err != nil {
 		t.Fatal(err)
 	}
-	changed := config
-	changed.DNSForwarding = DNSConfig{}
-	if err := current.configure(changed); err == nil {
-		t.Fatal("changed DNS forwarding while WireGuard was active")
-	}
-
 	tun, ns, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd77::2")}, nil, 1280)
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +198,52 @@ func TestWireGuardDNSForwarding(t *testing.T) {
 	if udpQueries.Load() != 4 || tcpQueries.Load() != 6 {
 		t.Fatalf("upstream received %d UDP and %d TCP queries (want 4 UDP, 6 TCP)", udpQueries.Load(), tcpQueries.Load())
 	}
+
+	t.Run("reload on open TCP connection", func(t *testing.T) {
+		next, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.Close()
+		var nextQueries atomic.Int32
+		go func() {
+			c, err := next.Accept()
+			if err == nil {
+				nextQueries.Add(1)
+				serveTestDNSStream(c)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tcp, err := ns.DialContext(ctx, "tcp", "192.0.2.53:53")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tcp.Close()
+		tcp.SetDeadline(time.Now().Add(5 * time.Second))
+		query := dnsNamedTestQuery(t, "reload.example.test.", 0)
+		ask := func() {
+			t.Helper()
+			if err := writeDNSFrame(tcp, query); err != nil {
+				t.Fatal(err)
+			}
+			response, err := readDNSFrame(tcp, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkDNSReply(t, response, false, dnsmessage.RCodeSuccess)
+		}
+		ask()
+		changed := config
+		changed.DNSForwarding.Endpoint = next.Addr().String()
+		if err := current.configure(changed); err != nil {
+			t.Fatal(err)
+		}
+		ask()
+		if got := nextQueries.Load(); got != 1 {
+			t.Fatalf("new upstream received %d queries, want 1", got)
+		}
+	})
 }
 
 func serveTestDNSStream(c net.Conn) {
@@ -281,11 +321,9 @@ func TestDNSForwarderEncrypted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.http != nil {
-				defer f.http.CloseIdleConnections()
-			}
-			if test.trust && f.http != nil {
-				f.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+			defer f.close()
+			if test.trust && f.dohTLS != nil {
+				f.dohTLS.RootCAs = roots
 			}
 			if test.trust && f.tls != nil {
 				f.tls.RootCAs = roots
@@ -473,9 +511,8 @@ func TestWireGuardDNSPipeliningNoHoL(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
-	off := false
 	if err := start(Config{
-		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort, EnableSOCKS: &off,
+		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: upstream.Addr().String()},
 	}); err != nil {
 		t.Fatal(err)
@@ -664,7 +701,7 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 
 	// Advance 25 seconds; second query with a different ID must hit cache with TTL 35.
 	now = now.Add(25 * time.Second)
-	q2 := dnsNamedTestQuery(t, "cached.example.", 1232)
+	q2 := dnsNamedTestQuery(t, "CaChEd.example.", 1232)
 	binary.BigEndian.PutUint16(q2[:2], 0x2002)
 	r2 := f.answer(context.Background(), q2, false, 1232)
 	if upstreamHits.Load() != 1 {
@@ -674,7 +711,7 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 	if err := parsed.Unpack(r2); err != nil {
 		t.Fatal(err)
 	}
-	if parsed.ID != 0x2002 || len(parsed.Answers) != 1 || parsed.Answers[0].Header.TTL != 35 {
+	if parsed.ID != 0x2002 || len(parsed.Questions) != 1 || parsed.Questions[0].Name.String() != "CaChEd.example." || len(parsed.Answers) != 1 || parsed.Answers[0].Header.TTL != 35 {
 		t.Fatalf("unexpected cached response: ID=%#x TTL=%v", parsed.ID, parsed.Answers)
 	}
 
@@ -682,17 +719,8 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 	if st.Queries != 2 || st.CacheHits != 1 || st.CacheEntries != 1 {
 		t.Fatalf("unexpected DNS stats: %+v", st)
 	}
-	if len(st.RecentQueries) != 2 || st.RecentQueries[0].Domain != "cached.example" || !st.RecentQueries[0].Cached || st.RecentQueries[1].Cached {
+	if len(st.RecentQueries) != 2 || st.RecentQueries[0].Domain != "CaChEd.example" || !st.RecentQueries[0].Cached || st.RecentQueries[1].Cached {
 		t.Fatalf("unexpected recent DNS queries: %+v", st.RecentQueries)
-	}
-
-	// Verify ring buffer caps RecentQueries at 5 entries (newest first).
-	for i := range 6 {
-		_ = f.answer(context.Background(), dnsNamedTestQuery(t, fmt.Sprintf("recent%d.example.", i), 1232), false, 1232)
-	}
-	st = f.stats()
-	if len(st.RecentQueries) != dnsRecentQueryMax || st.RecentQueries[0].Domain != "recent5.example" {
-		t.Fatalf("expected %d recent queries with recent5.example first, got %+v", dnsRecentQueryMax, st.RecentQueries)
 	}
 
 	// Advance past TTL (60s total) -> serve stale with a short TTL and
@@ -708,7 +736,7 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 	}
 	waitFor(t, func() bool { return upstreamHits.Load() == beforeExpiry+1 })
 	waitFor(t, func() bool {
-		_, h, stale, ok := f.cache.get(dnsmessage.Header{ID: 1, RecursionDesired: true}, parsed.Questions)
+		_, h, stale, ok := f.cache.get(q2, dnsmessage.Header{ID: 1, RecursionDesired: true}, parsed.Questions)
 		return ok && !stale && h.RCode == dnsmessage.RCodeSuccess
 	})
 
@@ -718,6 +746,138 @@ func TestDNSCacheHitAndTTLDecrement(t *testing.T) {
 	_ = f.answer(context.Background(), q2, false, 1232)
 	if upstreamHits.Load() != before+1 {
 		t.Fatalf("expected synchronous refetch after stale window, got %d hits (before %d)", upstreamHits.Load(), before)
+	}
+
+	t.Run("flush", func(t *testing.T) {
+		(*dnsForwarder)(nil).flushCache()
+		(&dnsForwarder{}).flushCache()
+		key, ok := makeDNSCacheKey(q2, dnsmessage.Header{RecursionDesired: true}, parsed.Questions)
+		if !ok || f.cache.len() != 1 {
+			t.Fatal("expected a cached response before flush")
+		}
+		f.flightMu.Lock()
+		f.staleFailUntil = map[dnsFlightKey]time.Time{{cache: key}: time.Now().Add(time.Minute)}
+		f.flightMu.Unlock()
+
+		f.flushCache()
+		f.flightMu.Lock()
+		backoffs := len(f.staleFailUntil)
+		f.flightMu.Unlock()
+		if entries := f.cache.len(); entries != 0 || backoffs != 0 {
+			t.Fatalf("after flush, got %d cached entries and %d stale backoffs", entries, backoffs)
+		}
+		before := upstreamHits.Load()
+		query := bytes.Clone(q2)
+		binary.BigEndian.PutUint16(query[:2], 0x7319)
+		reply := f.answer(context.Background(), query, false, 1232)
+		checkDNSReply(t, reply, false, dnsmessage.RCodeSuccess)
+		if hits := upstreamHits.Load(); hits != before+1 || f.cache.len() != 1 {
+			t.Fatalf("expected one upstream refetch and a new cache entry, got %d new hits and %d entries", hits-before, f.cache.len())
+		}
+	})
+}
+
+func TestDNSRecentQueryCapacity(t *testing.T) {
+	var f dnsForwarder
+	const total = 105
+	for i := 1; i <= total; i++ {
+		name := dnsmessage.MustNewName(fmt.Sprintf("recent%d.example.", i))
+		f.recordQuery([]dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA}}, dnsmessage.RCodeSuccess, false, 0)
+	}
+	recent := f.stats().RecentQueries
+	if len(recent) != 100 {
+		t.Fatalf("got %d recent queries, want 100", len(recent))
+	}
+	for i, query := range recent {
+		want := total - i
+		if query.ID != uint64(want) || query.Domain != fmt.Sprintf("recent%d.example", want) {
+			t.Fatalf("recent query %d = %+v, want ID %d and its domain", i, query, want)
+		}
+	}
+}
+
+func TestDNSHostTableServiceBindingHints(t *testing.T) {
+	name := dnsmessage.MustNewName("Hints.Example.")
+	ipv4 := []byte{0, 4, 0, 8, 192, 0, 2, 1, 192, 0, 2, 2}
+	ipv6 := []byte{0, 6, 0, 32}
+	for _, ip := range []string{"2001:db8::1", "2001:db8::2"} {
+		addr := netip.MustParseAddr(ip).As16()
+		ipv6 = append(ipv6, addr[:]...)
+	}
+	params := append(bytes.Clone(ipv4), ipv6...)
+	pack := func(t *testing.T, typ dnsmessage.Type, ttl uint32, data []byte) []byte {
+		t.Helper()
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{Response: true},
+			Questions: []dnsmessage.Question{{Name: name, Type: typ, Class: dnsmessage.ClassINET}},
+			Answers: []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: name, Class: dnsmessage.ClassINET, TTL: ttl},
+				Body:   &dnsmessage.UnknownResource{Type: typ, Data: data},
+			}},
+		}
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+
+	for _, tc := range []struct {
+		typ    dnsmessage.Type
+		ttl    uint32
+		target []byte
+		clamp  time.Duration
+	}{
+		{dnsTypeHTTPS, 1, []byte{0}, dnsHostMapMinTTL},
+		{dnsTypeSVCB, 86400, []byte{3, 's', 'v', 'c', 0}, dnsHostMapMaxTTL},
+	} {
+		t.Run(dnsTypeString(tc.typ), func(t *testing.T) {
+			table := newDNSHostTable()
+			now := time.Now()
+			table.now = func() time.Time { return now }
+			rdata := append(append([]byte{0, 1}, tc.target...), params...)
+			table.recordResponse("client", pack(t, tc.typ, tc.ttl, rdata))
+			if got := table.len(); got != 4 {
+				t.Fatalf("got %d host mappings, want 4", got)
+			}
+			for _, ip := range []string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"} {
+				if got := table.lookup("client", ip); got != "hints.example" {
+					t.Errorf("lookup of %s = %q, want hints.example", ip, got)
+				}
+				if got := table.entries[dnsHostKey{client: "client", ip: ip}].expiresAt; !got.Equal(now.Add(tc.clamp)) {
+					t.Errorf("TTL of %s = %s, want %s", ip, got.Sub(now), tc.clamp)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name         string
+		data         []byte
+		truncateWire bool
+	}{
+		{name: "AliasMode", data: append([]byte{0, 0, 3, 's', 'v', 'c', 0}, params...)},
+		{name: "truncated priority", data: []byte{0}},
+		{name: "truncated target", data: []byte{0, 1, 4, 's'}},
+		{name: "compressed target", data: append([]byte{0, 1, 0xc0, 0x0c}, params...)},
+		{name: "truncated param header", data: []byte{0, 1, 0, 0, 4, 0}},
+		{name: "truncated param value after valid hint", data: append([]byte{0, 1, 0}, params[:len(params)-1]...)},
+		{name: "invalid IPv4 hint size", data: []byte{0, 1, 0, 0, 4, 0, 3, 192, 0, 2}},
+		{name: "invalid IPv6 hint size", data: []byte{0, 1, 0, 0, 6, 0, 1, 0x20}},
+		{name: "empty hint", data: []byte{0, 1, 0, 0, 4, 0, 0}},
+		{name: "truncated wire", data: append([]byte{0, 1, 0}, params...), truncateWire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := pack(t, dnsTypeHTTPS, 60, tc.data)
+			if tc.truncateWire {
+				wire = wire[:len(wire)-1]
+			}
+			table := newDNSHostTable()
+			table.recordResponse("client", wire)
+			if got := table.len(); got != 0 {
+				t.Fatalf("got %d host mappings, want none", got)
+			}
+		})
 	}
 }
 
@@ -770,11 +930,12 @@ func TestDNSCoalescesConcurrentQueries(t *testing.T) {
 	}
 	defer f.close()
 
-	const n = 8
+	names := []string{"burst", "Burst", "bUrst", "buRst", "burSt", "bursT", "BURST", "BuRsT"}
+	n := len(names)
 	results := make(chan []byte, n)
-	for i := range n {
+	for i, label := range names {
 		go func() {
-			q := dnsNamedTestQuery(t, "burst.example.", 1232)
+			q := dnsNamedTestQuery(t, label+".example.", 1232)
 			binary.BigEndian.PutUint16(q[:2], uint16(0x3000+i))
 			results <- f.answer(context.Background(), q, false, 1232)
 		}()
@@ -788,6 +949,14 @@ func TestDNSCoalescesConcurrentQueries(t *testing.T) {
 		var m dnsmessage.Message
 		if err := m.Unpack(r); err != nil || len(m.Answers) != 1 {
 			t.Fatalf("bad coalesced reply: %v %+v", err, m)
+		}
+		i := int(m.ID) - 0x3000
+		if i < 0 || i >= len(names) {
+			t.Fatalf("unexpected response ID %#x", m.ID)
+		}
+		name := names[i] + ".example."
+		if len(m.Questions) != 1 || m.Questions[0].Name.String() != name {
+			t.Fatalf("question for ID %#x: got %v, want %s", m.ID, m.Questions, name)
 		}
 		ids[m.ID] = true
 	}
@@ -812,12 +981,17 @@ func TestDNSNegativeAnswerNotServedStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.put(h, q, msg.Header, wire)
-	if _, _, stale, ok := c.get(h, q); !ok || stale {
+	query, err := (&dnsmessage.Message{Header: h, Questions: q}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := makeDNSCacheKey(query, h, q)
+	c.put(key, msg.Header, wire)
+	if _, _, stale, ok := c.get(query, h, q); !ok || stale {
 		t.Fatalf("expected fresh negative hit")
 	}
 	now = now.Add(31 * time.Second)
-	if _, _, _, ok := c.get(h, q); ok {
+	if _, _, _, ok := c.get(query, h, q); ok {
 		t.Fatalf("expired NXDOMAIN must not be served stale")
 	}
 }
@@ -884,9 +1058,8 @@ func TestWireGuardTrafficDomainMapping(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
-	off := false
 	if err := start(Config{
-		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort, EnableSOCKS: &off,
+		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: dnsUDP.LocalAddr().String()},
 	}); err != nil {
 		t.Fatal(err)
@@ -959,5 +1132,151 @@ func TestWireGuardTrafficDomainMapping(t *testing.T) {
 	}
 	if st := current.tun.dns.stats(); st.HostMappings < 1 || st.Queries < 1 {
 		t.Fatalf("unexpected DNS runtime stats: %+v", st)
+	}
+}
+
+// A DoH connection that stops answering (cellular congestion, a dead NAT
+// binding) must not fail every lookup: the hedge on the second connection
+// answers, and later lookups prefer the connection that worked.
+func TestDoHHedgesStalledConnection(t *testing.T) {
+	var stalled sync.Map // remote addr of the connection that never answers
+	var first atomic.Bool
+	doh := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if first.CompareAndSwap(false, true) {
+			stalled.Store(r.RemoteAddr, true)
+		}
+		if _, ok := stalled.Load(r.RemoteAddr); ok {
+			<-r.Context().Done()
+			return
+		}
+		query, _ := io.ReadAll(r.Body)
+		reply, err := dnsTestReply(query, false)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", dnsMediaType)
+		w.Write(reply)
+	}))
+	doh.EnableHTTP2 = true
+	doh.StartTLS()
+	defer doh.Close()
+
+	f, err := newDNSForwarder(DNSConfig{Mode: "doh", Endpoint: doh.URL + "/dns-query"}, (&net.Dialer{}).DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	f.dohTLS.RootCAs = doh.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+
+	start := time.Now()
+	checkDNSReply(t, f.answer(context.Background(), dnsTestQuery(t, 1232), false, 1232), false, dnsmessage.RCodeSuccess)
+	if elapsed := time.Since(start); elapsed > dnsDoHHedgeDelay+time.Second {
+		t.Fatalf("hedged answer took %v", elapsed)
+	}
+	// The cache would answer a repeat; ask a different name so it goes upstream.
+	start = time.Now()
+	checkDNSReply(t, f.answer(context.Background(), dnsNamedTestQuery(t, "second.example.", 1232), false, 1232), false, dnsmessage.RCodeSuccess)
+	if elapsed := time.Since(start); elapsed > dnsDoHHedgeDelay/2 {
+		t.Fatalf("second lookup did not prefer the healthy connection: %v", elapsed)
+	}
+}
+
+func TestDNSCacheEDNSAndMinimumTTL(t *testing.T) {
+	c := newDNSCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	plain := dnsTestQuery(t, 0)
+	edns := dnsTestQuery(t, 1232)
+	do := bytes.Clone(edns)
+	do[len(do)-4] = 0x80 // DO in the final empty OPT record.
+	queries := [][]byte{plain, edns, do}
+	for i, query := range queries {
+		var m dnsmessage.Message
+		if err := m.Unpack(query); err != nil {
+			t.Fatal(err)
+		}
+		key, ok := makeDNSCacheKey(query, m.Header, m.Questions)
+		if !ok || key.edns != (i > 0) || key.dnssecOK != (i == 2) {
+			t.Fatalf("unexpected key for query %d: %+v", i, key)
+		}
+		m.Response = true
+		m.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 1},
+			Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, byte(i + 1)}},
+		}}
+		wire, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.put(key, m.Header, wire)
+	}
+	now = now.Add(dnsCacheMinTTL - time.Second)
+	for i, query := range queries {
+		var m dnsmessage.Message
+		if err := m.Unpack(query); err != nil {
+			t.Fatal(err)
+		}
+		wire, _, stale, ok := c.get(query, m.Header, m.Questions)
+		if !ok || stale {
+			t.Fatalf("query %d missed fresh cache", i)
+		}
+		if err := m.Unpack(wire); err != nil {
+			t.Fatal(err)
+		}
+		if a := m.Answers[0]; a.Header.TTL != 1 || a.Body.(*dnsmessage.AResource).A[3] != byte(i+1) {
+			t.Fatalf("query %d returned incorrect answer: %+v", i, a)
+		}
+	}
+}
+
+func TestDNSStaleRefreshDeduplicationAndBackoff(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	f, err := newDNSForwarder(DNSConfig{Mode: "plain", Endpoint: "127.0.0.1:53"}, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		calls.Add(1)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, fmt.Errorf("test upstream unavailable")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	query := dnsTestQuery(t, 1232)
+	var m dnsmessage.Message
+	if err := m.Unpack(query); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func() { f.refreshStale(query, false, 1232, m.Header, m.Questions) }
+	refresh()
+	waitFor(t, func() bool { return calls.Load() > 0 })
+	for range 20 {
+		refresh()
+	}
+	close(release)
+	f.bg.Wait()
+	for range 20 {
+		refresh()
+	}
+	f.bg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("got %d upstream calls, want 1", got)
+	}
+	cacheKey, _ := makeDNSCacheKey(query, m.Header, m.Questions)
+	key := dnsFlightKey{cache: cacheKey}
+	f.flightMu.Lock()
+	until := f.staleFailUntil[key]
+	f.staleFailUntil[key] = time.Now().Add(-time.Second)
+	f.flightMu.Unlock()
+	if !until.After(time.Now()) {
+		t.Fatal("missing active failure backoff")
+	}
+	refresh()
+	f.bg.Wait()
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("got %d upstream calls after backoff expired, want 2", got)
 	}
 }
