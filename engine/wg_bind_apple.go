@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/conn"
@@ -39,9 +40,16 @@ func (e *appleEndpoint) DstIP() netip.Addr { return e.AddrPort.Addr() }
 func (e *appleEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 type appleWireGuardBind struct {
-	mu   sync.RWMutex
-	ipv4 *net.UDPConn
-	ipv6 *net.UDPConn
+	mu       sync.RWMutex
+	ipv4     *net.UDPConn
+	ipv6     *net.UDPConn
+	profiler *latencyProfiler
+}
+
+func (b *appleWireGuardBind) setProfiler(p *latencyProfiler) {
+	b.mu.Lock()
+	b.profiler = p
+	b.mu.Unlock()
 }
 
 func (b *appleWireGuardBind) ParseEndpoint(s string) (conn.Endpoint, error) {
@@ -55,7 +63,7 @@ func (b *appleWireGuardBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	return &appleEndpoint{AddrPort: ap}, nil
 }
 
-func (b *appleWireGuardBind) BatchSize() int { return 1 }
+func (b *appleWireGuardBind) BatchSize() int { return wireGuardBatchSize }
 
 func (b *appleWireGuardBind) SetMark(mark uint32) error { return nil }
 
@@ -147,16 +155,46 @@ func (b *appleWireGuardBind) open(uport uint16, listen func(string, int) (*net.U
 	var fns []conn.ReceiveFunc
 	if v4conn != nil {
 		b.ipv4 = v4conn
-		fns = append(fns, makeAppleReceive(v4conn))
+		fns = append(fns, b.makeAppleReceive(v4conn))
 	}
 	if v6conn != nil {
 		b.ipv6 = v6conn
-		fns = append(fns, makeAppleReceive(v6conn))
+		fns = append(fns, b.makeAppleReceive(v6conn))
 	}
 	return fns, uint16(port), nil
 }
 
-func makeAppleReceive(c *net.UDPConn) conn.ReceiveFunc {
+func sockaddrToAddrPort(sa unix.Sockaddr) (netip.AddrPort, bool) {
+	switch v := sa.(type) {
+	case *unix.SockaddrInet4:
+		return netip.AddrPortFrom(netip.AddrFrom4(v.Addr), uint16(v.Port)), true
+	case *unix.SockaddrInet6:
+		addr := netip.AddrFrom16(v.Addr)
+		if addr.Is4In6() {
+			addr = addr.Unmap()
+		}
+		return netip.AddrPortFrom(addr, uint16(v.Port)), true
+	default:
+		return netip.AddrPort{}, false
+	}
+}
+
+func addrPortToSockaddr(ap netip.AddrPort) (unix.Sockaddr, bool) {
+	addr := ap.Addr()
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	if addr.Is4() {
+		return &unix.SockaddrInet4{Port: int(ap.Port()), Addr: addr.As4()}, true
+	}
+	if addr.Is6() && addr.Zone() == "" {
+		return &unix.SockaddrInet6{Port: int(ap.Port()), Addr: addr.As16()}, true
+	}
+	return nil, false
+}
+
+func (b *appleWireGuardBind) makeAppleReceive(c *net.UDPConn) conn.ReceiveFunc {
+	raw, _ := c.SyscallConn()
 	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, addr, err := c.ReadFromUDPAddrPort(packets[0])
 		if err != nil {
@@ -167,7 +205,35 @@ func makeAppleReceive(c *net.UDPConn) conn.ReceiveFunc {
 		}
 		sizes[0] = n
 		eps[0] = &appleEndpoint{AddrPort: addr}
-		return 1, nil
+		maxBatch := min(len(packets), len(sizes), len(eps))
+		count := 1
+		if maxBatch > 1 && raw != nil {
+			_ = raw.Control(func(fd uintptr) {
+				for count < maxBatch {
+					rn, from, rerr := unix.Recvfrom(int(fd), packets[count], unix.MSG_DONTWAIT)
+					if rerr != nil {
+						if rerr == syscall.EINTR {
+							continue
+						}
+						break
+					}
+					ap, ok := sockaddrToAddrPort(from)
+					if !ok {
+						continue
+					}
+					sizes[count] = rn
+					eps[count] = &appleEndpoint{AddrPort: ap}
+					count++
+				}
+			})
+		}
+		b.mu.RLock()
+		prof := b.profiler
+		b.mu.RUnlock()
+		if prof != nil {
+			prof.observeWGRecvBatch(count)
+		}
+		return count, nil
 	}
 }
 
@@ -201,14 +267,60 @@ func (b *appleWireGuardBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	} else {
 		c = b.ipv4
 	}
+	prof := b.profiler
 	b.mu.RUnlock()
 	if c == nil {
 		return syscall.EAFNOSUPPORT
 	}
-	for _, buf := range bufs {
-		if _, err := c.WriteToUDPAddrPort(buf, ae.AddrPort); err != nil {
-			return err
-		}
+	if len(bufs) == 0 {
+		return nil
 	}
-	return nil
+	var t0 time.Time
+	if prof != nil {
+		t0 = time.Now()
+	}
+	var err error
+	if len(bufs) == 1 {
+		_, err = c.WriteToUDPAddrPort(bufs[0], ae.AddrPort)
+	} else {
+		err = sendBatchUDP(c, bufs, ae.AddrPort)
+	}
+	if prof != nil {
+		prof.recordWGUDPSend(len(bufs), time.Since(t0))
+	}
+	return err
+}
+
+func sendBatchUDP(c *net.UDPConn, bufs [][]byte, ap netip.AddrPort) error {
+	sa, ok := addrPortToSockaddr(ap)
+	raw, rawErr := c.SyscallConn()
+	if !ok || rawErr != nil {
+		for _, buf := range bufs {
+			if _, err := c.WriteToUDPAddrPort(buf, ap); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	idx := 0
+	var sendErr error
+	if err := raw.Write(func(fd uintptr) bool {
+		for idx < len(bufs) {
+			if err := unix.Sendto(int(fd), bufs[idx], 0, sa); err != nil {
+				if err == syscall.EINTR {
+					continue
+				}
+				if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+					return false
+				}
+				sendErr = err
+				return true
+			}
+			idx++
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	return sendErr
 }

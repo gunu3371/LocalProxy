@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"runtime"
 	"runtime/pprof"
+	"sort"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -182,7 +183,21 @@ func (s *service) debugHandler(d *debugServer) http.Handler {
 			if s.tun != nil {
 				mtu = s.tun.mtu
 			}
-			status["diagnostics"] = map[string]any{"mtu": mtu, "debugUptimeSeconds": int64(time.Since(d.started).Seconds()), "sampledAt": time.Now().UTC().Format(time.RFC3339)}
+			bypassPeers := make([]string, 0)
+			for _, p := range s.configuredPeers {
+				if p.BypassQoS {
+					bypassPeers = append(bypassPeers, p.IPv4)
+				}
+			}
+			sort.Strings(bypassPeers)
+			status["diagnostics"] = map[string]any{
+				"mtu":                mtu,
+				"batchSize":          wireGuardBatchSize,
+				"bypassQoSPeers":     bypassPeers,
+				"cellular":           cellularStatusSummary(),
+				"debugUptimeSeconds": int64(time.Since(d.started).Seconds()),
+				"sampledAt":          time.Now().UTC().Format(time.RFC3339),
+			}
 			status["profiler"] = s.profiler.snapshot()
 			lifecycle.Unlock()
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")

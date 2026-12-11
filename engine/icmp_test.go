@@ -259,6 +259,9 @@ func TestEchoLoopbackSocket(t *testing.T) {
 func checkEchoLoopbackRoundTrip(t *testing.T, c net.PacketConn) {
 	t.Helper()
 	t.Cleanup(func() { c.Close() })
+	prev := testAllowNonPublicICMP
+	testAllowNonPublicICMP = true
+	t.Cleanup(func() { testAllowNonPublicICMP = prev })
 	out := make(chan []byte, 1)
 	r := newEchoRelay(&service{}, func(b []byte) { out <- b })
 	defer r.close()
@@ -318,7 +321,7 @@ func TestEchoConsumesOnlyIPv6EchoRequests(t *testing.T) {
 
 func TestEchoCellularDropsPrivateIPv4(t *testing.T) {
 	sock := newFakeEcho()
-	r := newEchoRelay(&service{cellularOnly: true}, func([]byte) {})
+	r := newEchoRelay(&service{}, func([]byte) {})
 	defer r.close()
 	opens := 0
 	r.open = func() (net.PacketConn, error) {
@@ -435,15 +438,13 @@ func TestEchoIPv6RejectsInvalidRequests(t *testing.T) {
 }
 
 func TestEchoIPv6CellularRejectsPrivateDestination(t *testing.T) {
-	for _, cellularOnly := range []bool{false, true} {
-		r := newEchoRelay(&service{cellularOnly: cellularOnly}, func([]byte) {})
-		sock := newFakeEcho()
-		r.open6 = func() (net.PacketConn, error) { return sock, nil }
-		r.handle(echoRequest6("fd00::1", 2))
-		r.close()
-		if sent := len(sock.sent) == 1; sent == cellularOnly {
-			t.Errorf("private IPv6 request forwarded = %t in cellular-only mode %t", sent, cellularOnly)
-		}
+	r := newEchoRelay(&service{}, func([]byte) {})
+	sock := newFakeEcho()
+	r.open6 = func() (net.PacketConn, error) { return sock, nil }
+	r.handle(echoRequest6("fd00::1", 2))
+	r.close()
+	if len(sock.sent) != 0 {
+		t.Errorf("private IPv6 request was unexpectedly forwarded")
 	}
 }
 

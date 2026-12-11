@@ -307,7 +307,7 @@ func TestTrafficLoad(t *testing.T) {
 	cp, cpub := pair(t)
 	const mtu = 1420
 	wgport := freePort(t, "udp")
-	if err := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, WireGuardMTU: mtu, DNSForwarding: dns, IngressQoS: os.Getenv("LP_QOS") == "1"}); err != nil {
+	if err := start(Config{PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgport, WireGuardMTU: mtu, DNSForwarding: dns}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { current.stop(); current = nil }()

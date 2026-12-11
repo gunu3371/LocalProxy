@@ -23,7 +23,10 @@ import (
 	"time"
 )
 
-const tunQueueCapacity = 1024
+const (
+	tunQueueCapacity   = 1024
+	wireGuardBatchSize = 64
+)
 
 const (
 	gatewayTCPForwarderSlots = 512
@@ -205,7 +208,7 @@ func newGateway(s *service, mtu int, dnsConfig DNSConfig) (*gateway, error) {
 			}
 			remote, e := s.dialContext(g.ctx, "udp", net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort)))
 			if e != nil {
-				if s.cellularOnly && !errors.Is(e, errNonPublicCellular) {
+				if !errors.Is(e, errNonPublicCellular) {
 					logf("WireGuard UDP: %v", e)
 				}
 				return
@@ -355,46 +358,78 @@ func enableGatewayKeepalive(ep tcpip.Endpoint) {
 func (g *gateway) File() *os.File           { return nil }
 func (g *gateway) Name() (string, error)    { return "LocalProxy", nil }
 func (g *gateway) MTU() (int, error)        { return g.mtu, nil }
-func (g *gateway) BatchSize() int           { return 1 }
+func (g *gateway) BatchSize() int           { return wireGuardBatchSize }
 func (g *gateway) Events() <-chan tun.Event { return g.events }
 func (g *gateway) Read(b [][]byte, sizes []int, offset int) (int, error) {
 	if len(b) == 0 || len(sizes) == 0 || offset < 0 || offset > len(b[0]) {
 		return 0, os.ErrInvalid
 	}
-	sizes[0] = 0
-	p := g.ep.ReadContext(g.ctx)
-	if p == nil {
+	limit := min(len(b), len(sizes), wireGuardBatchSize)
+	if len(b[0])-offset < g.mtu {
+		limit = 1
+	} else {
+		for i := 1; i < limit; i++ {
+			if offset > len(b[i]) || len(b[i])-offset < g.mtu {
+				limit = i
+				break
+			}
+		}
+	}
+	var pkts [wireGuardBatchSize]*stack.PacketBuffer
+	count := g.ep.ReadBatchContext(g.ctx, pkts[:limit])
+	if count == 0 {
+		sizes[0] = 0
 		return 0, os.ErrClosed
 	}
-	defer p.DecRef()
 	var t0 time.Time
 	if g.profiler != nil {
 		g.profiler.observeTunQueue(g.ep.NumQueued(), tunQueueCapacity)
 		t0 = time.Now()
 	}
-	dst := b[0][offset:]
-	if len(dst) < p.Size() {
-		return 0, io.ErrShortBuffer
-	}
-	// The views include unused reserved header space. Borrow them only while
-	// holding p's reference, and skip that space before copying packet bytes.
-	views, skip := p.AsViewList()
-	n := 0
-	for v := views.Front(); v != nil; v = v.Next() {
-		src := v.AsSlice()
-		if skip >= len(src) {
-			skip -= len(src)
-			continue
+	var totalBytes int64
+	copied := 0
+	for i := 0; i < count; i++ {
+		p := pkts[i]
+		dst := b[i][offset:]
+		if len(dst) < p.Size() {
+			for j := i; j < count; j++ {
+				pkts[j].DecRef()
+			}
+			if copied == 0 {
+				sizes[0] = 0
+				return 0, io.ErrShortBuffer
+			}
+			if g.profiler != nil {
+				g.profiler.recordTunRead(time.Since(t0))
+				g.profiler.observeTunTx(int64(copied), totalBytes)
+				g.profiler.observeTunReadBatch(copied)
+			}
+			return copied, io.ErrShortBuffer
 		}
-		n += copy(dst[n:], src[skip:])
-		skip = 0
+		// The views include unused reserved header space. Borrow them only while
+		// holding p's reference, and skip that space before copying packet bytes.
+		views, skip := p.AsViewList()
+		n := 0
+		for v := views.Front(); v != nil; v = v.Next() {
+			src := v.AsSlice()
+			if skip >= len(src) {
+				skip -= len(src)
+				continue
+			}
+			n += copy(dst[n:], src[skip:])
+			skip = 0
+		}
+		p.DecRef()
+		sizes[i] = n
+		totalBytes += int64(n)
+		copied++
 	}
-	sizes[0] = n
 	if g.profiler != nil {
 		g.profiler.recordTunRead(time.Since(t0))
-		g.profiler.observeTunTx(1, int64(n))
+		g.profiler.observeTunTx(int64(copied), totalBytes)
+		g.profiler.observeTunReadBatch(copied)
 	}
-	return 1, nil
+	return copied, nil
 }
 func (g *gateway) Write(bs [][]byte, offset int) (int, error) {
 	g.packetMu.RLock()

@@ -25,9 +25,10 @@ const STAGE_LABELS = [
   ['dns_upstream', 'DNS 업스트림 질의'],
   ['dns_cache', 'DNS 캐시 응답'],
   ['relay_upload_write', 'TCP 업로드 쓰기 (출구)'],
-  ['relay_download_write', 'TCP 다운로드 쓰기 (gVisor/Wi-Fi)'],
+  ['relay_download_write', 'TCP 다운로드 쓰기 (클라이언트/Wi-Fi)'],
   ['udp_nat_write', 'UDP NAT 송신 쓰기'],
   ['wg_rx_gap', 'WireGuard 수신 간격 (Wi-Fi 스톨)'],
+  ['wg_udp_send', 'WireGuard UDP 송신 (Wi-Fi)'],
   ['tun_queue_sojourn', 'TUN 큐 체류 (CoDel)'],
   ['tun_read_copy', 'TUN 읽기 복사'],
   ['tun_write_inject', 'TUN 쓰기 주입']
@@ -36,7 +37,7 @@ const STAGE_WARN_MS = {
   tcp_dial: 300, udp_dial: 200, tcp_ttfb: 500,
   dns_upstream: 200, dns_cache: 5,
   relay_upload_write: 100, relay_download_write: 100, udp_nat_write: 100,
-  wg_rx_gap: 250, tun_queue_sojourn: 5, tun_read_copy: 5, tun_write_inject: 5
+  wg_rx_gap: 250, wg_udp_send: 20, tun_queue_sojourn: 5, tun_read_copy: 5, tun_write_inject: 5
 };
 let lastSlowEvents = [];
 function formatMs(v) {
@@ -278,19 +279,41 @@ function renderProfiler(prof) {
 
   const qCap = prof.tunQueueCapacity || 1024;
   addTo(sum, '측정 경과', `${prof.uptimeSeconds || 0}초`);
+  const r60 = prof.recent60s || {};
+  addTo(
+    sum,
+    `최근 ${r60.windowSeconds || 60}초 현황`,
+    `TUN 드롭 ${r60.tunDrops || 0} (ECN ${r60.tunEcnMarks || 0}) · TCP Dial 성공 ${r60.tcpDialOk || 0} / 실패 ${r60.tcpDialFails || 0} · DNS 성공 ${r60.dnsUpstreamOk || 0} / 오류 ${r60.dnsUpstreamErrors || 0}`,
+    (r60.tunDrops || 0) > 0 || (r60.tcpDialFails || 0) > 0 || (r60.dnsUpstreamErrors || 0) > 0
+  );
   addTo(sum, 'TUN 큐 깊이 (현재 / 최대)', `${prof.tunQueueDepth || 0} / ${prof.tunQueueMax || 0} (용량 ${qCap})`, (prof.tunQueueMax || 0) >= qCap * 0.8);
   const perFlowDrops = prof.tunQueueDropsPerFlow ?? 0;
   const capacityDrops = prof.tunQueueDropsCapacity ?? 0;
   const coDelDrops = prof.tunQueueDropsCoDel ?? 0;
-  addTo(sum, 'TUN 큐 드롭', `흐름별 한도 ${perFlowDrops} · 전체 용량 ${capacityDrops} · CoDel ${coDelDrops}`, perFlowDrops > 0 || capacityDrops > 0 || coDelDrops > 0);
+  const ecnMarks = prof.tunQueueEcnMarks ?? 0;
+  addTo(sum, 'TUN 큐 드롭 · ECN', `흐름별 한도 ${perFlowDrops} · 전체 용량 ${capacityDrops} · CoDel ${coDelDrops} · ECN 마킹 ${ecnMarks}`, perFlowDrops > 0 || capacityDrops > 0 || coDelDrops > 0);
+  const tb = prof.tunReadBatch || {};
+  const sb = prof.wgSendBatch || {};
+  const rb = prof.wgRecvBatch || {};
+  addTo(sum, '배치 크기 (평균 / 최대)', `TUN 읽기 ${(tb.avg || 0).toFixed(1)}/${tb.max || 0} · WG 송신 ${(sb.avg || 0).toFixed(1)}/${sb.max || 0} · WG 수신 ${(rb.avg || 0).toFixed(1)}/${rb.max || 0}`);
   const udpFlowDrops = prof.udpFlowDrops ?? 0;
   const tcpDialDrops = prof.tcpDialLimitDrops ?? 0;
-  addTo(sum, '흐름/슬롯 한도 드롭', `TCP Dial 슬롯 초과 ${tcpDialDrops.toLocaleString('ko-KR')} · UDP 흐름 초과 ${udpFlowDrops.toLocaleString('ko-KR')}`, udpFlowDrops > 0 || tcpDialDrops > 0);
+  const udpNat = prof.udpNat || {};
+  addTo(sum, '흐름/슬롯 한도 · UDP NAT', `TCP Dial 슬롯 초과 ${tcpDialDrops.toLocaleString('ko-KR')} · UDP 흐름 초과 ${udpFlowDrops.toLocaleString('ko-KR')} · UDP NAT 세션 ${udpNat.activeSessions || 0}/${udpNat.sessionsMax || 0} (오류 ${udpNat.openErrors || 0})`, udpFlowDrops > 0 || tcpDialDrops > 0 || (udpNat.openErrors || 0) > 0);
+  addTo(sum, '클라이언트 백프레셔 (2초+)', `${(prof.relayBackpressureCount || 0).toLocaleString('ko-KR')}회`);
+  const doh = prof.doh || {};
+  addTo(sum, 'DoH 내부 통계', `헤징 ${doh.hedges || 0} · 재시도 ${doh.retries || 0} · 캐시IP 적중 ${doh.cachedIPHits || 0} · 폴백 ${doh.cachedIPFallbacks || 0}`);
   addTo(sum, '동시 Dial (현재 / 최대)', `${prof.activeDials || 0} / ${prof.activeDialsMax || 0}`);
   const t = prof.tcpDialOutcomes || {};
-  const u = prof.udpDialOutcomes || {};
   addTo(sum, 'TCP Dial 결과', `성공 ${t.ok || 0} · 타임아웃 ${t.timeout || 0} · 대기초과 ${t.waitingTimeout || 0} · 사설차단 ${t.nonPublic || 0} · 오류 ${t.error || 0}`, (t.timeout || 0) + (t.waitingTimeout || 0) > 0);
-  addTo(sum, 'UDP Dial 결과', `성공 ${u.ok || 0} · 타임아웃 ${u.timeout || 0} · 대기초과 ${u.waitingTimeout || 0} · 사설차단 ${u.nonPublic || 0} · 오류 ${u.error || 0}`, (u.timeout || 0) + (u.waitingTimeout || 0) > 0);
+  const topDialFails = prof.tcpDialFailTargets || [];
+  if (topDialFails.length) {
+    addTo(sum, 'TCP Dial 실패 상위 목적지', topDialFails.map(x => `${x.target} (${x.count}회)`).join(', '), true);
+  }
+  const topDNSErrs = prof.dnsErrorReasons || [];
+  if (topDNSErrs.length) {
+    addTo(sum, 'DNS 오류 유형 상위', topDNSErrs.map(x => `${x.target} (${x.count}회)`).join(', '), true);
+  }
 
   renderCharts(prof.timeline);
 
@@ -401,18 +424,23 @@ function render(data) {
   const peers = parsePeers(data.wireguard || '');
   const summary = $('summary'); summary.replaceChildren();
   const port = (data.wireguard || '').match(/^listen_port=(\d+)$/m)?.[1];
+  const diag = data.diagnostics || {};
+  const cell = diag.cellular || {};
+  const cellSummary = cell.unavailable
+    ? '비지원 플랫폼'
+    : `if=${cell.cellularIndex || 0} · v4=${cell.hasV4 ? '1' : '0'} v6=${cell.hasV6 ? '1' : '0'} · NAT64 ${cell.nat64Prefix || '—'}${cell.nat64Discovered ? ' (탐색됨)' : ''}`;
+  const bypassList = Array.isArray(diag.bypassQoSPeers) && diag.bypassQoSPeers.length ? diag.bypassQoSPeers.join(', ') : '없음';
   const statusRows = [
     ['WireGuard', data.wireguardRunning ? '실행 중' : '중지됨'],
     ['WireGuard 포트', port ? `UDP ${port}` : '—'],
-    ['인터넷 출구', data.cellularOnly ? '셀룰러 전용' : '자동'],
-    ['MTU', data.diagnostics?.mtu || '—'],
-    ['웹 진단 실행 시간', `${data.diagnostics?.debugUptimeSeconds ?? 0}초`]
+    ['인터넷 출구', '셀룰러 전용'],
+    ['셀룰러 상태', cellSummary],
+    ['MTU · 배치 크기', `${diag.mtu || '—'} · Batch ${diag.batchSize || 1}`],
+    ['QoS·큐 분배 우회 피어', bypassList],
+    ['웹 진단 실행 시간', `${diag.debugUptimeSeconds ?? 0}초`]
   ];
   if (Number.isFinite(data.sessionBytes)) {
     statusRows.push(['세션 데이터 사용량', bytes(data.sessionBytes)]);
-  }
-  if (typeof data.dataCapReached === 'boolean') {
-    statusRows.push(['세션 데이터 한도', data.dataCapReached ? '도달' : '미도달', data.dataCapReached]);
   }
   for (const [label, value, warn] of statusRows) {
     const dt = document.createElement('dt'), dd = document.createElement('dd');

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -128,6 +129,7 @@ func TestWireGuardDNSForwarding(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
+	useHostTestEgress(t)
 	config := Config{
 		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: upstream.Addr().String()},
@@ -511,6 +513,7 @@ func TestWireGuardDNSPipeliningNoHoL(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
+	useHostTestEgress(t)
 	if err := start(Config{
 		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: upstream.Addr().String()},
@@ -1058,6 +1061,7 @@ func TestWireGuardTrafficDomainMapping(t *testing.T) {
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgPort := freePort(t, "udp")
+	useHostTestEgress(t)
 	if err := start(Config{
 		PrivateKey: sp, PeerPublicKey: cpub, WireGuardPort: wgPort,
 		DNSForwarding: DNSConfig{Mode: "plain", Endpoint: dnsUDP.LocalAddr().String()},
@@ -1278,5 +1282,103 @@ func TestDNSStaleRefreshDeduplicationAndBackoff(t *testing.T) {
 	f.bg.Wait()
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("got %d upstream calls after backoff expired, want 2", got)
+	}
+}
+
+type stubAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c stubAddrConn) RemoteAddr() net.Addr { return c.remote }
+func (c stubAddrConn) Close() error         { return nil }
+
+func TestDoHCachedDialerCachesAndFallsBack(t *testing.T) {
+	var dialed []string
+	failCached := false
+	resolved := &net.TCPAddr{IP: net.ParseIP("2606:4700:4700::1111"), Port: 443}
+	d := newDoHCachedDialer(func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if failCached && addr == "[2606:4700:4700::1111]:443" {
+			return nil, errors.New("cached IP unreachable")
+		}
+		return stubAddrConn{remote: resolved}, nil
+	})
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	// First dial resolves hostname and caches the global IPv6 remote address.
+	c, err := d.dial(context.Background(), "tcp", "cloudflare-dns.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	// Second dial uses the cached IP directly.
+	c, err = d.dial(context.Background(), "tcp", "cloudflare-dns.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	// Third dial fails on cached IP and falls back to hostname.
+	failCached = true
+	c, err = d.dial(context.Background(), "tcp", "cloudflare-dns.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	want := []string{
+		"cloudflare-dns.com:443",
+		"[2606:4700:4700::1111]:443",
+		"[2606:4700:4700::1111]:443",
+		"cloudflare-dns.com:443",
+	}
+	if len(dialed) != len(want) {
+		t.Fatalf("dialed = %v, want %v", dialed, want)
+	}
+	for i := range want {
+		if dialed[i] != want[i] {
+			t.Fatalf("dialed[%d] = %q, want %q (all=%v)", i, dialed[i], want[i], dialed)
+		}
+	}
+}
+
+func TestDoHRetriesStaleConnection(t *testing.T) {
+	var attempts atomic.Int32
+	doh := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			// Abruptly tear down the first connection to simulate a dead idle stream.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					conn.Close()
+					return
+				}
+			}
+		}
+		query, _ := io.ReadAll(r.Body)
+		reply, err := dnsTestReply(query, false)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", dnsMediaType)
+		w.Write(reply)
+	}))
+	doh.StartTLS()
+	defer doh.Close()
+
+	f, err := newDNSForwarder(DNSConfig{Mode: "doh", Endpoint: doh.URL + "/dns-query"}, (&net.Dialer{}).DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	f.dohTLS.RootCAs = doh.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	// Disable lane 2 so recovery is verified on lane 0's single-attempt retry.
+	f.doh[1] = nil
+
+	reply := f.answer(context.Background(), dnsTestQuery(t, 1232), false, 1232)
+	checkDNSReply(t, reply, false, dnsmessage.RCodeSuccess)
+	if got := attempts.Load(); got < 2 {
+		t.Fatalf("expected retry after connection drop, got %d attempt(s)", got)
 	}
 }

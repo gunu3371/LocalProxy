@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/net/icmp"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -45,13 +44,13 @@ type echoRelay struct {
 }
 
 func newEchoRelay(s *service, emit func([]byte)) *echoRelay {
-	open := func() (net.PacketConn, error) { return icmp.ListenPacket("udp4", "0.0.0.0") }
-	open6 := func() (net.PacketConn, error) { return icmp.ListenPacket("udp6", "::") }
-	if s.cellularOnly {
-		open = cellularICMPOpener()
-		open6 = cellularICMPv6Opener()
+	return &echoRelay{
+		service:  s,
+		emit:     emit,
+		sessions: make(map[echoKey6]*echoSession),
+		open:     cellularICMPOpener(),
+		open6:    cellularICMPv6Opener(),
 	}
-	return &echoRelay{service: s, emit: emit, sessions: make(map[echoKey6]*echoSession), open: open, open6: open6}
 }
 func internetChecksum(b []byte) uint16 {
 	return checksumWithSum(b, 0)
@@ -135,8 +134,12 @@ func (r *echoRelay) handle6(b []byte) bool {
 	return true
 }
 
+// testAllowNonPublicICMP, when set by a test, allows loopback ICMP round-trip
+// tests on hosts without a cellular interface. Never set in production.
+var testAllowNonPublicICMP bool
+
 func (r *echoRelay) send(source, dst netip.Addr, msg []byte) {
-	if r.service != nil && r.service.cellularOnly && (!dst.IsGlobalUnicast() || dst.IsPrivate()) {
+	if !testAllowNonPublicICMP && (!dst.IsGlobalUnicast() || dst.IsPrivate()) {
 		return
 	}
 	k := echoKey6{source.As16(), dst.As16(), binary.BigEndian.Uint16(msg[4:6])}

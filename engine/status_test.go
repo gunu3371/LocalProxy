@@ -37,7 +37,7 @@ func TestStatusLiveAndFull(t *testing.T) {
 	}
 	history.add("client-a", "example.com", 123, 456)
 	history.add("client-b", "example.org", 7, 8)
-	s := &service{history: history, session: "test-session", cellularOnly: true}
+	s := &service{history: history, session: "test-session"}
 	end := s.beginFlow("10.77.0.2", "example.com:443", "TCP")
 	defer end()
 	setStatusService(t, s)
@@ -76,8 +76,8 @@ func TestStatusLiveAndFull(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"running": "false", "wireguardRunning": "false",
-		"sessionBytes": "0", "dataCapReached": "false",
-		"session": `"test-session"`, "wireguard": `""`, "cellularOnly": "true",
+		"sessionBytes": "0",
+		"session": `"test-session"`, "wireguard": `""`,
 	} {
 		if string(live[key]) != want {
 			t.Errorf("%s = %s, want %s", key, live[key], want)
@@ -87,7 +87,7 @@ func TestStatusLiveAndFull(t *testing.T) {
 	if err := json.Unmarshal(live["connections"], &flows); err != nil || !reflect.DeepEqual(flows, s.flowSnapshot()) {
 		t.Fatalf("connections = %+v, error = %v", flows, err)
 	}
-	if len(live) != 10 {
+	if len(live) != 8 {
 		t.Fatalf("unexpected live fields: %v", live)
 	}
 }
@@ -98,8 +98,7 @@ func TestStatusEmptyCompatibility(t *testing.T) {
 		full := decodeStatus(t, true)
 		if string(full["traffic"]) != "[]" || string(full["connections"]) != "[]" ||
 			string(full["running"]) != "false" || string(full["wireguardRunning"]) != "false" ||
-			string(full["trafficVersion"]) != "0" || string(full["sessionBytes"]) != "0" ||
-			string(full["dataCapReached"]) != "false" || full["dataCapBytes"] != nil {
+			string(full["trafficVersion"]) != "0" || string(full["sessionBytes"]) != "0" {
 			t.Fatalf("unexpected empty status: %s", full)
 		}
 		live := decodeStatus(t, false)

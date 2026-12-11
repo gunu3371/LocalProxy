@@ -261,7 +261,7 @@ func TestCellularEgressDoesNotFallBackToLoopback(t *testing.T) {
 	defer listener.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	server := &service{cellularOnly: true}
+	server := &service{}
 	if conn, err := server.dialContext(ctx, "tcp", listener.Addr().String()); err == nil {
 		conn.Close()
 		t.Fatal("cellular-only connection reached a loopback listener")

@@ -10,9 +10,6 @@ import (
 
 func enabled(v *bool) bool { return v == nil || *v }
 func (s *service) configure(cfg Config) error {
-	if cfg.CellularOnly != s.cellularOnly {
-		return fmt.Errorf("stop the service before changing internet egress")
-	}
 	if enabled(cfg.EnableWireGuard) {
 		mtu, e := wireGuardMTU(cfg.WireGuardMTU)
 		if e != nil {
@@ -34,12 +31,6 @@ func (s *service) configure(cfg Config) error {
 	} else {
 		s.stopWireGuard()
 	}
-	s.dataCapMu.Lock()
-	s.dataCapBytes.Store(cfg.DataCapBytes)
-	s.dataCapMu.Unlock()
-	if s.wg != nil {
-		s.checkDataCap(s.sessionBytes.Load())
-	}
 	return s.configureDebug(cfg)
 }
 func (s *service) allowKind(kind string) {
@@ -59,9 +50,6 @@ func (s *service) closeKind(kind string) {
 	s.disabledKinds[kind] = true
 	for c, k := range s.kinds {
 		if k == kind {
-			if cancel := s.bulkCancels[c]; cancel != nil {
-				cancel()
-			}
 			c.Close()
 			delete(s.connections, c)
 			delete(s.kinds, c)
@@ -88,20 +76,18 @@ func (s *service) startWireGuard(cfg Config) error {
 	if e != nil {
 		return e
 	}
-	// The device can start processing packets as soon as it sees EventUp.
-	// Enable the cap once configure commits the settings and checks the total.
-	previousCap := s.dataCapBytes.Swap(0)
 	previousBytes := s.sessionBytes.Swap(0)
-	previousReached := s.dataCapReached.Swap(false)
 	defer func() {
 		if s.wg == nil {
-			s.dataCapBytes.Store(previousCap)
 			s.sessionBytes.Store(previousBytes)
-			s.dataCapReached.Store(previousReached)
 		}
 	}()
 	s.allowKind("wireguard")
-	d := device.NewDevice(t, newWireGuardBind(), &device.Logger{Verbosef: func(format string, args ...any) {
+	bind := newWireGuardBind()
+	if pb, ok := bind.(interface{ setProfiler(*latencyProfiler) }); ok {
+		pb.setProfiler(s.profiler)
+	}
+	d := device.NewDevice(t, bind, &device.Logger{Verbosef: func(format string, args ...any) {
 		if s.debugVerbose.Load() {
 			logf("WireGuard: "+format, args...)
 		}

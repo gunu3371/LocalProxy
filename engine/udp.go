@@ -137,10 +137,15 @@ type udpNAT struct {
 	lastOpenErrorLog atomic.Int64
 }
 
+// testOpenUDPHook, when set by a test, replaces cellular UDP socket creation so
+// host tests without a cellular interface can test the UDP NAT end to end.
+// Never set in production.
+var testOpenUDPHook func(ctx context.Context, ipv6 bool) (net.PacketConn, error)
+
 func newUDPNAT(s *service, g *gateway, mtu int) *udpNAT {
-	open := defaultOpenUDPPacketConn
-	if s != nil && s.cellularOnly {
-		open = listenCellularUDP
+	open := listenCellularUDP
+	if testOpenUDPHook != nil {
+		open = testOpenUDPHook
 	}
 	return &udpNAT{
 		service:  s,
@@ -150,15 +155,6 @@ func newUDPNAT(s *service, g *gateway, mtu int) *udpNAT {
 		mtu:      mtu,
 		sessions: make(map[udpNATKey]*udpNATSession),
 	}
-}
-
-func defaultOpenUDPPacketConn(ctx context.Context, ipv6 bool) (net.PacketConn, error) {
-	network, addr := "udp4", "0.0.0.0:0"
-	if ipv6 {
-		network, addr = "udp6", "[::]:0"
-	}
-	var lc net.ListenConfig
-	return lc.ListenPacket(ctx, network, addr)
 }
 
 func udpChecksum4(src, dst, udpSeg []byte) uint16 {
@@ -279,7 +275,7 @@ func (r *udpNAT) allowDestination(dst netip.Addr) bool {
 	if dst.Is6() && dst.IsLinkLocalUnicast() {
 		return false
 	}
-	if r.service != nil && r.service.cellularOnly && (!dst.IsGlobalUnicast() || dst.IsPrivate()) {
+	if testOpenUDPHook == nil && (!dst.IsGlobalUnicast() || dst.IsPrivate()) {
 		return false
 	}
 	return true
@@ -345,6 +341,7 @@ func (r *udpNAT) getOrCreateSession(key udpNATKey, dst netip.Addr, dstPort uint1
 	if err != nil {
 		if r.gw != nil {
 			r.gw.udpFlows.Add(-1)
+			r.gw.profiler.observeUDPNATOpenError()
 		}
 		now := time.Now().Unix()
 		if last := r.lastOpenErrorLog.Load(); now-last >= 5 && r.lastOpenErrorLog.CompareAndSwap(last, now) {
@@ -385,8 +382,12 @@ func (r *udpNAT) getOrCreateSession(key udpNATKey, dst netip.Addr, dstPort uint1
 		s.endFlow = r.service.beginFlow(peerStr, flowDest, "UDP")
 	}
 	r.sessions[key] = s
+	active := len(r.sessions)
 	r.wg.Add(1)
 	r.mu.Unlock()
+	if r.gw != nil {
+		r.gw.profiler.observeUDPNATSessions(active)
+	}
 
 	go r.readLoop(s)
 	return s
@@ -397,7 +398,11 @@ func (r *udpNAT) dropSession(key udpNATKey, s *udpNATSession) {
 	if r.sessions[key] == s {
 		delete(r.sessions, key)
 	}
+	active := len(r.sessions)
 	r.mu.Unlock()
+	if r.gw != nil {
+		r.gw.profiler.observeUDPNATSessions(active)
+	}
 	s.conn.Close()
 }
 
@@ -408,7 +413,11 @@ func (r *udpNAT) readLoop(s *udpNATSession) {
 		if r.sessions[s.key] == s {
 			delete(r.sessions, s.key)
 		}
+		active := len(r.sessions)
 		r.mu.Unlock()
+		if r.gw != nil {
+			r.gw.profiler.observeUDPNATSessions(active)
+		}
 		s.conn.Close()
 		if s.endFlow != nil {
 			s.endFlow()

@@ -69,6 +69,7 @@ func buildTestUDPv6(src, dst netip.Addr, srcPort, dstPort uint16, payload []byte
 }
 
 func TestUDPNATFullConeEndToEnd(t *testing.T) {
+	useHostTestUDP(t)
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgport := freePort(t, "udp")
@@ -207,6 +208,7 @@ func TestUDPNATFullConeEndToEnd(t *testing.T) {
 }
 
 func TestUDPNATIPv6FullCone(t *testing.T) {
+	useHostTestUDP(t)
 	// Verify IPv6 EIM + EIF directly against udpNAT using loopback IPv6 sockets.
 	stun1, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
 	if err != nil {
@@ -228,7 +230,7 @@ func TestUDPNATIPv6FullCone(t *testing.T) {
 	g := &gateway{ctx: context.Background()}
 	nat := &udpNAT{
 		gw:       g,
-		open:     defaultOpenUDPPacketConn,
+		open:     openLocalTestUDP,
 		emit:     func(b []byte, _ bool) { emitted <- bytes.Clone(b) },
 		mtu:      1420,
 		sessions: make(map[udpNATKey]*udpNATSession),
@@ -396,6 +398,7 @@ func TestUDPNATFragmentationIPv4AndIPv6(t *testing.T) {
 }
 
 func TestUDPNATDNSInterceptAndIdlePromotion(t *testing.T) {
+	useHostTestUDP(t)
 	s := &service{}
 	g, err := newGateway(s, 1280, DNSConfig{Mode: "plain", Endpoint: "1.1.1.1"})
 	if err != nil {
@@ -439,7 +442,7 @@ func TestUDPNATCellularPolicyBlocksNonPublic(t *testing.T) {
 	var opened atomic.Int32
 	g := &gateway{ctx: context.Background()}
 	nat := &udpNAT{
-		service: &service{cellularOnly: true},
+		service: &service{},
 		gw:      g,
 		open: func(context.Context, bool) (net.PacketConn, error) {
 			opened.Add(1)

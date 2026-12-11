@@ -73,3 +73,73 @@ func TestAppleWireGuardBindPreservesPortWithoutIPv6(t *testing.T) {
 		t.Fatalf("Open returned %d receivers, port %d, err %v; want one receiver at IPv4 port %d", len(receive), port, err, v4port)
 	}
 }
+
+func TestAppleWireGuardBindBatchSendReceive(t *testing.T) {
+	bindA := newWireGuardBind()
+	if got := bindA.BatchSize(); got != wireGuardBatchSize {
+		t.Fatalf("BatchSize = %d, want %d", got, wireGuardBatchSize)
+	}
+	recvA, portA, err := bindA.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bindA.Close()
+
+	bindB := newWireGuardBind()
+	recvB, portB, err := bindB.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bindB.Close()
+	_ = recvA
+
+	epB, err := bindA.ParseEndpoint("127.0.0.1:" + itoa(portB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 16
+	sendBufs := make([][]byte, count)
+	for i := range count {
+		sendBufs[i] = []byte{byte(i), 0xaa, 0xbb, 0xcc}
+	}
+	if err := bindA.Send(sendBufs, epB); err != nil {
+		t.Fatalf("batch Send: %v", err)
+	}
+
+	got := 0
+	recvBufs := make([][]byte, wireGuardBatchSize)
+	for i := range recvBufs {
+		recvBufs[i] = make([]byte, 64)
+	}
+	sizes := make([]int, wireGuardBatchSize)
+	eps := make([]conn.Endpoint, wireGuardBatchSize)
+	deadline := time.Now().Add(3 * time.Second)
+	for got < count && time.Now().Before(deadline) {
+		n, err := recvB[0](recvBufs, sizes, eps)
+		if err != nil {
+			t.Fatalf("batch Receive: %v", err)
+		}
+		for i := range n {
+			if sizes[i] != 4 || recvBufs[i][0] != byte(got) || eps[i].DstToString() != "127.0.0.1:"+itoa(portA) {
+				t.Fatalf("packet %d mismatch: size=%d data=%x ep=%s", got, sizes[i], recvBufs[i][:sizes[i]], eps[i].DstToString())
+			}
+			got++
+		}
+	}
+	if got != count {
+		t.Fatalf("received %d/%d packets", got, count)
+	}
+}
+
+func itoa(v uint16) string {
+	var b [5]byte
+	i := len(b)
+	for {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			return string(b[i:])
+		}
+	}
+}

@@ -159,6 +159,6 @@ final class LiveActivityController {
 
     private static func sameStructure(_ a: LocalProxyLiveState, _ b: LocalProxyLiveState) -> Bool {
         a.wireGuard == b.wireGuard && a.activePeers == b.activePeers &&
-            a.totalPeers == b.totalPeers && a.cellularOnly == b.cellularOnly && a.cellularAvailable == b.cellularAvailable
+            a.totalPeers == b.totalPeers && a.cellularAvailable == b.cellularAvailable
     }
 }

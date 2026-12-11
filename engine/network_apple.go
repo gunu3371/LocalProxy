@@ -446,6 +446,26 @@ func (c *cellularUDP6NAT64Conn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
+func cellularStatusSummary() map[string]any {
+	var cIdx C.uint32_t
+	var cV4, cV6 C.bool
+	C.lp_network_cellular_caps(&cIdx, &cV4, &cV6)
+	var monBuf [160]C.char
+	C.lp_network_cellular_monitor_info(&monBuf[0], C.size_t(len(monBuf)))
+	nat64Mu.RLock()
+	prefixStr := formatNAT64Prefix(nat64Prefix)
+	discovered := nat64Discovered
+	nat64Mu.RUnlock()
+	return map[string]any{
+		"monitor":         C.GoString(&monBuf[0]),
+		"cellularIndex":   uint32(cIdx),
+		"hasV4":           bool(cV4),
+		"hasV6":           bool(cV6),
+		"nat64Prefix":     prefixStr,
+		"nat64Discovered": discovered,
+	}
+}
+
 func probeCellularEgress() map[string]any {
 	cellularMonitor.Do(func() { C.lp_network_monitor_cellular() })
 	var monBuf [160]C.char
@@ -502,19 +522,19 @@ func probeCellularEgress() map[string]any {
 		"nat64Discovered": discovered,
 		"interfaces":      ifaces,
 		"nw_type_v4": runProbe(func(ctx context.Context) (net.Conn, error) {
-			return dialNetworkFramework(ctx, "tcp", "1.1.1.1:443", C.nw_interface_type_cellular)
+			return dialNetworkFramework(ctx, "tcp", "1.0.0.1:443", C.nw_interface_type_cellular)
 		}),
 		"nw_type_v6": runProbe(func(ctx context.Context) (net.Conn, error) {
 			return dialNetworkFramework(ctx, "tcp", "[2606:4700:4700::1111]:443", C.nw_interface_type_cellular)
 		}),
 		"bsd_bound_v4": runProbe(func(ctx context.Context) (net.Conn, error) {
-			return dialBoundCellularBSD(ctx, "tcp4", "1.1.1.1:443", cellIdx)
+			return dialBoundCellularBSD(ctx, "tcp4", "1.0.0.1:443", cellIdx)
 		}),
 		"bsd_bound_v6": runProbe(func(ctx context.Context) (net.Conn, error) {
 			return dialBoundCellularBSD(ctx, "tcp6", "[2606:4700:4700::1111]:443", cellIdx)
 		}),
 		"bsd_nat64_v4": runProbe(func(ctx context.Context) (net.Conn, error) {
-			return dialBoundCellularBSD(ctx, "tcp6", net.JoinHostPort(synthesizeNAT64(netip.MustParseAddr("1.1.1.1")).String(), "443"), cellIdx)
+			return dialBoundCellularBSD(ctx, "tcp6", net.JoinHostPort(synthesizeNAT64(netip.MustParseAddr("1.0.0.1")).String(), "443"), cellIdx)
 		}),
 	}
 	return results

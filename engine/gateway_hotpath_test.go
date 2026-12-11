@@ -306,9 +306,38 @@ func TestGatewayMTUAndBatchSize(t *testing.T) {
 		if got, err := g.MTU(); got != mtu || err != nil || g.ep.MTU() != uint32(mtu) {
 			t.Fatalf("MTU = %d, %v; endpoint=%d, want %d", got, err, g.ep.MTU(), mtu)
 		}
-		if g.BatchSize() != 1 {
-			t.Fatal("gateway must use single-packet batches")
+		if g.BatchSize() != wireGuardBatchSize {
+			t.Fatalf("BatchSize = %d, want %d", g.BatchSize(), wireGuardBatchSize)
 		}
+	}
+}
+
+func TestGatewayReadBatch(t *testing.T) {
+	g := hotpathGateway(t, 1420)
+	const count = 16
+	for i := range count {
+		payload := bytes.Repeat([]byte{byte(i + 1)}, 200)
+		p := hotpathPacket(64, 28, payload[:100], payload[100:])
+		hotpathEnqueue(t, g, p)
+		p.DecRef()
+	}
+	const offset = 16
+	bufs := make([][]byte, wireGuardBatchSize)
+	sizes := make([]int, wireGuardBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, offset+1500)
+	}
+	n, err := g.Read(bufs, sizes, offset)
+	if err != nil || n != count {
+		t.Fatalf("batch Read = %d, %v; want %d", n, err, count)
+	}
+	for i := range count {
+		if sizes[i] != 228 {
+			t.Fatalf("sizes[%d] = %d, want 228", i, sizes[i])
+		}
+	}
+	if g.ep.NumQueued() != 0 {
+		t.Fatalf("queued after batch Read = %d, want 0", g.ep.NumQueued())
 	}
 }
 
@@ -367,6 +396,37 @@ func BenchmarkGatewayRead(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func BenchmarkGatewayReadBatch64(b *testing.B) {
+	g := hotpathGateway(b, 1420)
+	const size = 1420
+	payload := bytes.Repeat([]byte{0x5a}, size-28)
+	p := hotpathPacket(64, 28, payload[:len(payload)/2], payload[len(payload)/2:])
+	defer p.DecRef()
+	bufs := make([][]byte, wireGuardBatchSize)
+	sizes := make([]int, wireGuardBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, size+16)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(size * wireGuardBatchSize))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var packets stack.PacketBufferList
+		for range wireGuardBatchSize {
+			packets.PushBack(p.IncRef())
+		}
+		if n, err := g.ep.WritePackets(packets); n != wireGuardBatchSize || err != nil {
+			b.Fatalf("enqueue = %d, %v", n, err)
+		}
+		for _, pkt := range packets.AsSlice() {
+			pkt.DecRef()
+		}
+		if n, err := g.Read(bufs, sizes, 16); n != wireGuardBatchSize || err != nil {
+			b.Fatalf("batch Read = %d, %v", n, err)
 		}
 	}
 }

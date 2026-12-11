@@ -38,17 +38,9 @@ struct ServerOverviewView: View {
                 }.buttonStyle(.borderedProminent).disabled(model.busy)
             } footer: { Text("같은 공유기 Wi‑Fi, 개인용 핫스팟 또는 USB 테더링으로 기기를 연결하세요.") }
             Section {
-                Picker("인터넷 출구", selection: $model.cellularOnly) {
-                    Text("자동").tag(false)
-                    Text("셀룰러 전용").tag(true)
-                }.disabled(model.running || model.busy)
-                if model.cellularOnly {
-                    LabeledContent("셀룰러 경로", value: model.cellularPathStatus)
-                }
-                Toggle("다운로드 지연 완화 · 실험", isOn: $model.ingressQoS)
-                    .disabled(model.running || model.busy)
+                LabeledContent("셀룰러 경로", value: model.cellularPathStatus)
             } footer: {
-                Text((model.running || model.busy ? "출구와 지연 완화를 변경하려면 서버를 중지하세요." : model.cellularOnly ? "외부 TCP·UDP 연결과 WireGuard IPv4 ping에 셀룰러를 사용합니다. 셀룰러를 사용할 수 없으면 요청이 실패하며, 공유기 내부 목적지에 접근하지 못할 수 있습니다." : "iOS가 외부 연결에 사용할 네트워크를 선택합니다.") + " 지연 완화는 대용량 다운로드 속도를 낮춰 혼잡한 회선의 응답성을 높입니다. 속도가 느리면 끄세요.")
+                Text("외부 TCP·UDP 연결과 WireGuard IPv4/IPv6 ping에 셀룰러를 사용합니다. 셀룰러를 사용할 수 없으면 요청이 실패하며, 공유기 내부 목적지에 접근하지 못할 수 있습니다.")
             }
             Section("실행 방식") {
                 Picker("백그라운드", selection: $model.mode) {
@@ -102,30 +94,16 @@ struct ServerOverviewView: View {
 
 private struct ServerProtectionSection: View {
     @EnvironmentObject var model: ServerModel
-    @State private var limit = ""
-    @State private var megabytesPerUnit = 1
 
     var body: some View {
         Section {
-            LabeledContent("세션 데이터 한도", value: model.dataCapMB == 0 ? "무제한" : "\(model.dataCapMB) MB")
-            TextField("데이터 한도", text: $limit).keyboardType(.numberPad)
-            Picker("데이터 한도 단위", selection: $megabytesPerUnit) {
-                Text("MB").tag(1)
-                Text("GB").tag(1_000)
-            }
-            Button("데이터 한도 저장") { model.saveDataCap(limit, megabytesPerUnit: megabytesPerUnit) }
-                .disabled(model.busy)
             Picker("저배터리 자동 중지", selection: $model.batteryStopPercent) {
                 Text("끄기").tag(0)
                 ForEach([20, 15, 10], id: \.self) { Text("\($0)%").tag($0) }
             }
             Toggle("상태 알림", isOn: Binding(get: { model.notificationsEnabled }, set: model.setNotificationsEnabled))
         } header: { Text("자동 중지 및 알림") } footer: {
-            Text("데이터 한도는 현재 서버 세션의 WireGuard 송수신량에 적용됩니다. 0은 무제한입니다. 저배터리 자동 중지는 앱이 상태를 확인할 수 있을 때 동작합니다.")
-        }
-        .onAppear {
-            megabytesPerUnit = model.dataCapMB > 0 && model.dataCapMB.isMultiple(of: 1_000) ? 1_000 : 1
-            limit = String(model.dataCapMB / megabytesPerUnit)
+            Text("저배터리 자동 중지는 앱이 상태를 확인할 수 있을 때 동작합니다.")
         }
     }
 }
@@ -503,7 +481,7 @@ struct DNSStatusView: View {
     @State private var endpoint = ""
 
     private let presets: [(name: String, httpsHost: String, tlsHost: String, address: String)] = [
-        ("Cloudflare", "cloudflare-dns.com", "one.one.one.one", "1.1.1.1"),
+        ("Cloudflare", "cloudflare-dns.com", "one.one.one.one", "1.0.0.1"),
         ("Google", "dns.google", "dns.google", "8.8.8.8"),
         ("Quad9", "dns.quad9.net", "dns.quad9.net", "9.9.9.9"),
         ("AdGuard", "dns.adguard-dns.com", "dns.adguard-dns.com", "94.140.14.14")

@@ -26,6 +26,10 @@ func cellularICMPv6Opener() func() (net.PacketConn, error) {
 	return cellularICMPOpener()
 }
 
+func cellularStatusSummary() map[string]any {
+	return map[string]any{"unavailable": true}
+}
+
 func probeCellularEgress() map[string]any {
 	return map[string]any{"error": "cellular probe requires Apple Network.framework"}
 }

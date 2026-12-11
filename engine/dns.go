@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,12 +42,15 @@ const (
 
 	// Send the same DoH query on the second connection if the first has not
 	// answered by then. Cellular lookups normally finish well under this.
-	dnsDoHHedgeDelay = 1 * time.Second
+	dnsDoHHedgeDelay = 500 * time.Millisecond
 	// HTTP/2 health check: ping a connection that has received nothing for
 	// dnsDoHReadIdle and drop it if the ping is unanswered, instead of
-	// queueing every later query on a dead connection.
-	dnsDoHReadIdle    = 3 * time.Second
-	dnsDoHPingTimeout = 2 * time.Second
+	// queueing every later query on a dead connection. 10s avoids killing
+	// healthy connections during brief cellular radio idle transitions.
+	dnsDoHReadIdle        = 10 * time.Second
+	dnsDoHPingTimeout     = 2 * time.Second
+	dnsDoHResolvedAddrTTL = 5 * time.Minute
+	dnsDoHCachedDialMax   = 2 * time.Second
 )
 
 var dnsUDPBuffers = sync.Pool{New: func() any { b := make([]byte, dnsUDPQueryMax); return &b }}
@@ -214,8 +218,11 @@ func newDNSForwarder(config DNSConfig, dial func(context.Context, string, string
 		}
 		f.addr = u.String()
 		f.dohTLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		cached := newDoHCachedDialer(dial)
+		cached.getProfiler = func() *latencyProfiler { return f.profiler }
+		dohDial := cached.dial
 		for i := range f.doh {
-			client, err := newDoHClient(dial, f.dohTLS)
+			client, err := newDoHClient(dohDial, f.dohTLS)
 			if err != nil {
 				return nil, err
 			}
@@ -648,6 +655,7 @@ func (f *dnsForwarder) exchangeHTTPS(ctx context.Context, query []byte) ([]byte,
 			}
 		case <-hedge.C:
 			if sent < len(f.doh) {
+				f.profiler.observeDoHHedge()
 				send(1 - primary)
 				sent++
 			}
@@ -660,7 +668,122 @@ func (f *dnsForwarder) exchangeHTTPS(ctx context.Context, query []byte) ([]byte,
 	}
 }
 
+// dohCachedDialer remembers the last global IP resolved for a DoH hostname so
+// subsequent cellular dials and reconnects can take the faster BSD bound-socket
+// path instead of re-resolving via Network.framework every time. TLS SNI and
+// certificate verification remain tied to the original URL hostname.
+type dohCachedDialer struct {
+	base        func(context.Context, string, string) (net.Conn, error)
+	now         func() time.Time
+	getProfiler func() *latencyProfiler
+
+	mu        sync.Mutex
+	host      string
+	addr      netip.Addr
+	expiresAt time.Time
+}
+
+func newDoHCachedDialer(base func(context.Context, string, string) (net.Conn, error)) *dohCachedDialer {
+	return &dohCachedDialer{base: base, now: time.Now}
+}
+
+func (d *dohCachedDialer) profiler() *latencyProfiler {
+	if d.getProfiler != nil {
+		return d.getProfiler()
+	}
+	return nil
+}
+
+func (d *dohCachedDialer) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return d.base(ctx, network, address)
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return d.base(ctx, network, address)
+	}
+
+	d.mu.Lock()
+	cached := d.addr
+	valid := d.host == host && cached.IsValid() && d.now().Before(d.expiresAt)
+	d.mu.Unlock()
+
+	if valid {
+		fastCtx, cancel := context.WithTimeout(ctx, dnsDoHCachedDialMax)
+		conn, err := d.base(fastCtx, network, net.JoinHostPort(cached.String(), port))
+		cancel()
+		if err == nil {
+			d.profiler().observeDoHCachedHit()
+			return conn, nil
+		}
+		d.profiler().observeDoHCachedFallback()
+		// Drop the cached IP on failure (e.g. cellular IPv6/NAT64 change) and
+		// fall back to full hostname resolution within the caller's context.
+		d.mu.Lock()
+		if d.host == host && d.addr == cached {
+			d.addr = netip.Addr{}
+			d.expiresAt = time.Time{}
+		}
+		d.mu.Unlock()
+		if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+
+	conn, err := d.base(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ta != nil {
+		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+			ip = ip.Unmap()
+			if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				d.mu.Lock()
+				d.host = host
+				d.addr = ip
+				d.expiresAt = d.now().Add(dnsDoHResolvedAddrTTL)
+				d.mu.Unlock()
+			}
+		}
+	}
+	return conn, nil
+}
+
+var errDoHNonRetryable = errors.New("non-retryable DoH error")
+
+func isDoHRetryableError(err error) bool {
+	if err == nil || errors.Is(err, errDoHNonRetryable) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, http.ErrUseLastResponse) {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &unknownAuth) || errors.As(err, &hostnameErr) || errors.As(err, &certInvalid) || errors.As(err, &recordErr) {
+		return false
+	}
+	var alertErr tls.AlertError
+	return !errors.As(err, &alertErr)
+}
+
 func (f *dnsForwarder) exchangeHTTPSOn(ctx context.Context, client *http.Client, query []byte) ([]byte, error) {
+	// DoH POST queries are idempotent, so retry once on a fresh connection when
+	// an idle HTTP/2 stream breaks (e.g. "http2: client connection lost" or
+	// connection reset after cellular radio sleep/handoff).
+	for attempt := range 2 {
+		b, err := f.doHTTPSOnce(ctx, client, query)
+		if err == nil || attempt == 1 || ctx.Err() != nil || !isDoHRetryableError(err) {
+			return b, err
+		}
+		f.profiler.observeDoHRetry()
+		client.CloseIdleConnections()
+	}
+	return nil, ctx.Err()
+}
+
+func (f *dnsForwarder) doHTTPSOnce(ctx context.Context, client *http.Client, query []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.addr, bytes.NewReader(query))
 	if err != nil {
 		return nil, err
@@ -674,11 +797,11 @@ func (f *dnsForwarder) exchangeHTTPSOn(ctx context.Context, client *http.Client,
 	defer resp.Body.Close()
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK || mediaType != dnsMediaType {
-		return nil, fmt.Errorf("invalid DoH response (HTTP %d)", resp.StatusCode)
+		return nil, fmt.Errorf("%w: invalid DoH response (HTTP %d)", errDoHNonRetryable, resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, dnsMessageMax+1))
 	if len(b) > dnsMessageMax {
-		return nil, errors.New("DoH response exceeds DNS message size")
+		return nil, fmt.Errorf("%w: DoH response exceeds DNS message size", errDoHNonRetryable)
 	}
 	return b, err
 }
@@ -829,10 +952,9 @@ func writeDNSFrame(w io.Writer, message []byte) error {
 const defaultDNSTestDomain = "google.com"
 
 type DNSTestRequest struct {
-	Mode         string
-	Endpoint     string
-	Domain       string
-	CellularOnly bool
+	Mode     string
+	Endpoint string
+	Domain   string
 }
 
 type DNSTestResult struct {
@@ -880,8 +1002,7 @@ func dnsRCodeString(code dnsmessage.RCode) string {
 }
 
 func testDNS(ctx context.Context, req DNSTestRequest) DNSTestResult {
-	s := &service{cellularOnly: req.CellularOnly, profiler: newLatencyProfiler()}
-	s.dialer.Timeout = dnsTimeout
+	s := &service{profiler: newLatencyProfiler()}
 	return testDNSWithDialer(ctx, req, s.dialContext)
 }
 

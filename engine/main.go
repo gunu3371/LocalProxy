@@ -26,7 +26,6 @@ import (
 
 type Config struct {
 	HistoryPath     string
-	CellularOnly    bool
 	PrivateKey      string
 	PeerPublicKey   string
 	Peers           []PeerConfig
@@ -34,24 +33,14 @@ type Config struct {
 	WireGuardMTU    int
 	DNSForwarding   DNSConfig
 	EnableWireGuard *bool
-	DataCapBytes    uint64 `json:",omitempty"`
 	DebugMode       bool
 	DebugPort       int
-	// IngressQoS paces bulk TCP downloads using dial RTT as a congestion
-	// signal. Off by default: on the real internet, dial RTT differs per
-	// destination, so a far server looks like congestion and throttles
-	// healthy links. Useful only on bufferbloated links with uniform RTT.
-	IngressQoS bool `json:",omitempty"`
 }
 type service struct {
 	history         *trafficStore
 	peerIdentities  map[string]string
 	bypassQoSPeers  map[string]bool
 	configuredPeers map[string]PeerConfig
-	qos             *ingressQoS
-	bulkCancels     map[net.Conn]context.CancelFunc
-	dialer          net.Dialer
-	cellularOnly    bool
 	wg              *device.Device
 	tun             *gateway
 	mu              sync.Mutex
@@ -60,10 +49,7 @@ type service struct {
 	kinds           map[net.Conn]string
 	disabledKinds   map[string]bool
 	session         string
-	dataCapMu       sync.Mutex
-	dataCapBytes    atomic.Uint64
 	sessionBytes    atomic.Uint64
-	dataCapReached  atomic.Bool
 	flowMu          sync.Mutex
 	flows           map[uint64]FlowInfo
 	nextFlow        uint64
@@ -138,18 +124,9 @@ func start(cfg Config) error {
 		return e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &service{connections: make(map[net.Conn]bool), history: history, ctx: ctx, cancel: cancel, cellularOnly: cfg.CellularOnly, profiler: newLatencyProfiler()}
-	if cfg.IngressQoS {
-		s.qos = &ingressQoS{}
-		logf("Ingress QoS: bulk download pacing enabled")
-	}
+	s := &service{connections: make(map[net.Conn]bool), history: history, ctx: ctx, cancel: cancel, profiler: newLatencyProfiler()}
 	history.startSaving()
-	s.dialer.Timeout = 15 * time.Second
-	if cfg.CellularOnly {
-		logf("Egress: cellular only (TCP/UDP)")
-	} else {
-		logf("Egress: iOS/system default routing")
-	}
+	logf("Egress: cellular only (TCP/UDP)")
 	if e := s.configure(cfg); e != nil {
 		s.stop()
 		return e
@@ -202,9 +179,6 @@ func (s *service) relayMeteredForPeer(peer string, a, b net.Conn, meter func(int
 	done := make(chan struct{}, 2)
 	copyDirection := func(dst net.Conn, src io.Reader, writer meterWriter) {
 		written, err := copyStream(writer, src)
-		if reader, ok := src.(*bulkReader); ok {
-			reader.close()
-		}
 		results <- copyResult{written, err}
 		if err == nil {
 			if c, ok := dst.(interface{ CloseWrite() error }); ok {
@@ -215,16 +189,7 @@ func (s *service) relayMeteredForPeer(peer string, a, b net.Conn, meter func(int
 	}
 	go copyDirection(b, a, meterWriter{Writer: b, meter: meter, upload: true, profiler: s.profiler, target: target})
 	down := meterWriter{Writer: a, meter: meter, profiler: s.profiler, target: target, started: started, firstByte: &firstDown}
-	var stopPacing chan struct{}
-	if s.shouldPaceDownload(remoteAddr) && !s.isBypassQoSPeer(peer) {
-		stopPacing = make(chan struct{})
-		go func() {
-			reader := &bulkReader{service: s, client: a, remote: b, stopped: stopPacing}
-			copyDirection(a, reader, down)
-		}()
-	} else {
-		go copyDirection(a, b, down)
-	}
+	go copyDirection(a, b, down)
 
 	canceled := s.context().Done()
 	var timeout <-chan time.Time
@@ -250,9 +215,6 @@ wait:
 		}
 	}
 	if completed < 2 {
-		if stopPacing != nil {
-			close(stopPacing)
-		}
 		now := time.Now()
 		a.SetDeadline(now)
 		b.SetDeadline(now)
@@ -356,15 +318,10 @@ func statusSnapshot(includeTraffic bool) map[string]any {
 	status := map[string]any{
 		"running": wg, "wireguardRunning": wg, "session": session,
 		"connections": flows, "logs": l, "wireguard": redact(ipc),
-		"sessionBytes": uint64(0), "dataCapReached": false,
+		"sessionBytes": uint64(0),
 	}
 	if current != nil {
-		status["cellularOnly"] = current.cellularOnly
-		status["dataCapReached"] = current.dataCapReached.Load()
 		status["sessionBytes"] = current.sessionBytes.Load()
-		if capBytes := current.dataCapBytes.Load(); capBytes > 0 {
-			status["dataCapBytes"] = capBytes
-		}
 	}
 	if current != nil && current.debug != nil {
 		status["debug"] = map[string]any{"port": current.debug.port, "token": current.debug.token}
@@ -524,7 +481,7 @@ func (w meterWriter) Write(b []byte) (int, error) {
 	}
 	n, e := w.Writer.Write(b)
 	if w.profiler != nil {
-		w.profiler.recordRelayWrite(w.upload, w.target, time.Since(t0))
+		w.profiler.recordRelayWrite(w.upload, w.target, time.Since(t0), e)
 	}
 	if w.meter != nil {
 		if w.upload {

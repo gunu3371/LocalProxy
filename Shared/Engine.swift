@@ -4,8 +4,6 @@ import Darwin
 
 struct ServerConfiguration: Codable {
     var HistoryPath: String? = nil
-    var EgressInterface: String = ""
-    var CellularOnly: Bool? = nil
     var PrivateKey: String
     var PeerPublicKey: String? = nil
     var Peers: [ServerPeer]? = nil
@@ -13,10 +11,8 @@ struct ServerConfiguration: Codable {
     var WireGuardMTU: Int? = nil
     var DNSForwarding: DNSForwardingConfiguration? = nil
     var EnableWireGuard: Bool? = nil
-    var DataCapBytes: UInt64? = nil
     var DebugMode: Bool? = nil
     var DebugPort: Int? = nil
-    var IngressQoS: Bool? = nil
 }
 struct DNSForwardingConfiguration: Codable {
     var Mode: DNSForwardingMode
@@ -26,7 +22,6 @@ struct DNSTestRequest: Codable, Sendable {
     var Mode: DNSForwardingMode
     var Endpoint: String
     var Domain: String
-    var CellularOnly: Bool
 }
 struct DNSTestResult: Decodable, Sendable {
     var ok: Bool
@@ -53,7 +48,7 @@ enum DNSForwardingMode: String, CaseIterable, Codable {
         case .off: return ""
         case .doh: return "https://cloudflare-dns.com/dns-query"
         case .dot: return "one.one.one.one"
-        case .plain: return "1.1.1.1"
+        case .plain: return "1.0.0.1"
         }
     }
 }

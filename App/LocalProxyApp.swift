@@ -77,7 +77,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         let saved = UserDefaults.standard.integer(forKey: "wireGuardPort")
         return (1...65535).contains(saved) ? saved : 51820
     }()
-    static let defaultClientDNS = "1.1.1.1, 2606:4700:4700::1111"
+    static let defaultClientDNS = "1.0.0.1, 2606:4700:4700::1111"
     @Published private(set) var clientDNS = UserDefaults.standard.string(forKey: "clientDNS") ?? defaultClientDNS
     @Published var excludeLANFromTunnel = UserDefaults.standard.bool(forKey: "excludeLANFromTunnel") {
         didSet {
@@ -85,7 +85,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             updateClientConfig()
         }
     }
-    @Published private(set) var dataCapMB = UserDefaults.standard.integer(forKey: "dataCapMB")
     @Published var batteryStopPercent = UserDefaults.standard.integer(forKey: "batteryStopPercent") {
         didSet {
             UserDefaults.standard.set(batteryStopPercent, forKey: "batteryStopPercent")
@@ -95,10 +94,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     @Published private(set) var notificationsEnabled = UserDefaults.standard.bool(forKey: "notificationsEnabled")
     private var lastCellularLossNotice = Date.distantPast
     private var hadAlwaysLocationPermission = false
-    private var sessionBytes: UInt64 = 0
-    private var sessionPeerBytes: [String: UInt64] = [:]
     private var protectionStopPending = false
-    private var dataCapStopReported = false
 
     @Published var wireGuardMTU: Int = {
         let saved = UserDefaults.standard.integer(forKey: "wireGuardMTU")
@@ -121,8 +117,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
                 restartPolling()
                 updateBatteryMonitoring()
                 if !running {
-                    sessionBytes = 0
-                    sessionPeerBytes = [:]
                     protectionStopPending = false
                     lastHistoryRefresh = .distantPast
                     lastSeenTrafficVersion = nil
@@ -141,10 +135,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     /// Lock screen / Dynamic Island status while a server runs.
     @Published var liveActivityEnabled = UserDefaults.standard.object(forKey: "liveActivityEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(liveActivityEnabled, forKey: "liveActivityEnabled"); syncLiveActivity() }
-    }
-    /// Bulk download pacing. Off by default because it throttles healthy links.
-    @Published var ingressQoS = UserDefaults.standard.bool(forKey: "ingressQoS") {
-        didSet { UserDefaults.standard.set(ingressQoS, forKey: "ingressQoS") }
     }
     var liveActivityAvailable: Bool { liveActivity.isSupported }
     @Published var dnsForwardingMode = DNSForwardingMode(rawValue: UserDefaults.standard.string(forKey: "dnsForwardingMode") ?? "") ?? .off {
@@ -255,9 +245,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
     private func updateIdleTimer() { UIApplication.shared.isIdleTimerDisabled = running && mode == 0 }
-    @Published var cellularOnly = UserDefaults.standard.bool(forKey: "cellularOnly") {
-        didSet { UserDefaults.standard.set(cellularOnly, forKey: "cellularOnly") }
-    }
     @Published private(set) var cellularPathStatus = "확인 중…"
     private var cellularAvailable: Bool?
     private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
@@ -320,10 +307,10 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             Task { @MainActor in
                 guard let self else { return }
                 self.cellularPathStatus = status
-                if self.cellularAvailable == true, !available, self.running, self.cellularOnly,
+                if self.cellularAvailable == true, !available, self.running,
                    Date().timeIntervalSince(self.lastCellularLossNotice) >= 60 {
                     self.lastCellularLossNotice = Date()
-                    self.notify(title: "셀룰러 경로 끊김", body: "셀룰러 전용 모드에서 인터넷 연결이 중단되었습니다.")
+                    self.notify(title: "셀룰러 경로 끊김", body: "셀룰러 경로가 끊겨 인터넷 연결이 중단되었습니다.")
                 }
                 if self.cellularAvailable != available {
                     self.cellularAvailable = available
@@ -419,9 +406,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             let nextRunning = status == .connected || (running && [.reasserting, .disconnecting].contains(status))
             let nextBusy = [.connecting, .disconnecting, .reasserting].contains(status)
             if running != nextRunning {
-                if nextRunning {
-                    dataCapStopReported = false
-                } else {
+                if !nextRunning {
                     wireGuardRunning = false
                 }
                 running = nextRunning
@@ -537,10 +522,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
     }
     private struct StatusEnvelope: Decodable, Sendable {
         var running: Bool?
-        var cellularOnly: Bool?
         var wireguardRunning: Bool?
-        var dataCapReached: Bool?
-        var sessionBytes: UInt64?
         var session: String?
         var logs: [String]?
         var wireguard: String?
@@ -552,7 +534,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         var dns: DNSRuntimeStatus?
 
         var isWireGuardRunning: Bool {
-            dataCapReached != true && (wireguardRunning ?? running ?? false)
+            wireguardRunning ?? running ?? false
         }
     }
     private func applyDecodedStatus(_ value: StatusEnvelope, snapshots: [String: WireGuardPeerSnapshot]) {
@@ -564,9 +546,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
                 lastLocalHistoryRefresh = .distantPast
             }
             running = nextRunning
-        }
-        if nextRunning, let policy = value.cellularOnly, policy != cellularOnly {
-            cellularOnly = policy
         }
         let lines = value.logs ?? []
         let ipc = value.wireguard ?? ""
@@ -587,18 +566,8 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
 
         lastSeenTrafficVersion = value.trafficVersion
         let session = value.session ?? ""
-        if let bytes = value.sessionBytes {
-            sessionBytes = bytes
-            sessionPeerBytes = [:]
-        } else if nextRunning {
-            // Older engines expose only WireGuard peer counters.
-            accumulateSessionBytes(snapshots: snapshots, sessionChanged: session != statusSession)
-        }
-        if value.dataCapReached == true {
-            handleDataCapStop()
-        } else if nextRunning {
-            dataCapStopReported = false
-            checkProtections(usePeerDataCap: value.sessionBytes == nil)
+        if nextRunning {
+            checkProtections()
         }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = previousSample.map { now - $0 } ?? 0
@@ -772,26 +741,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
 
-    func saveDataCap(_ text: String, megabytesPerUnit: Int) {
-        guard !busy else { return }
-        guard let amount = Int(text), megabytesPerUnit > 0,
-              (0...1_000_000 / megabytesPerUnit).contains(amount) else {
-            message = "데이터 한도를 0~1,000,000 MB 사이로 입력하세요."
-            return
-        }
-        let limit = amount * megabytesPerUnit
-        let previous = dataCapMB
-        guard limit != previous else { return }
-        dataCapMB = limit
-        UserDefaults.standard.set(limit, forKey: "dataCapMB")
-        if running {
-            reconfigureServer {
-                self.dataCapMB = previous
-                UserDefaults.standard.set(previous, forKey: "dataCapMB")
-            }
-        }
-    }
-
     func setNotificationsEnabled(_ enabled: Bool) {
         if !enabled {
             notificationsEnabled = false
@@ -828,50 +777,20 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         UIDevice.current.isBatteryMonitoringEnabled = running && batteryStopPercent > 0
     }
 
-    private func accumulateSessionBytes(snapshots: [String: WireGuardPeerSnapshot], sessionChanged: Bool) {
-        if sessionChanged { sessionPeerBytes = [:]; sessionBytes = 0 }
-        for (key, peer) in snapshots {
-            let bytes = UInt64(peer.receivedBytes) + UInt64(peer.sentBytes)
-            let previous = sessionPeerBytes[key] ?? 0
-            let delta = bytes >= previous ? bytes - previous : bytes
-            let (total, overflow) = sessionBytes.addingReportingOverflow(delta)
-            sessionBytes = overflow ? .max : total
-            sessionPeerBytes[key] = bytes
-        }
-        sessionPeerBytes = sessionPeerBytes.filter { snapshots[$0.key] != nil }
-    }
-
-    private func handleDataCapStop() {
-        if !dataCapStopReported {
-            dataCapStopReported = true
-            let notice = "WireGuard 세션 데이터 한도(\(dataCapMB) MB)에 도달했습니다. 서버를 중지했습니다."
-            message = notice
-            notify(title: "서버 자동 중지", body: notice)
-        }
-        if mode == 2, let connection = manager?.connection, connection.status == .connected {
-            connection.stopVPNTunnel()
-        }
-    }
-
-    private func checkProtections(usePeerDataCap: Bool) {
+    private func checkProtections() {
         guard !busy, !protectionStopPending else { return }
         let device = UIDevice.current
-        let reachedCap = usePeerDataCap && dataCapMB > 0 && sessionBytes >= UInt64(dataCapMB) * 1_000_000
         let batteryLimit = batteryStopPercent
         let lowBattery = batteryLimit > 0 && device.batteryLevel >= 0 && device.batteryState != .charging
             && Double(device.batteryLevel) * 100 <= Double(batteryLimit) + 0.01
-        guard reachedCap || lowBattery else { return }
+        guard lowBattery else { return }
         protectionStopPending = true
         Task {
             do {
                 try await stopServer()
-                if reachedCap {
-                    handleDataCapStop()
-                } else if !dataCapStopReported {
-                    let notice = "배터리 잔량이 \(batteryLimit)% 이하입니다. 서버를 중지했습니다."
-                    message = notice
-                    notify(title: "서버 자동 중지", body: notice)
-                }
+                let notice = "배터리 잔량이 \(batteryLimit)% 이하입니다. 서버를 중지했습니다."
+                message = notice
+                notify(title: "서버 자동 중지", body: notice)
             } catch {
                 protectionStopPending = false
                 message = error.localizedDescription
@@ -985,8 +904,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         let request = DNSTestRequest(
             Mode: dnsForwardingMode,
             Endpoint: dnsEndpoint.trimmingCharacters(in: .whitespacesAndNewlines),
-            Domain: trimmedDomain.isEmpty ? "google.com" : trimmedDomain,
-            CellularOnly: cellularOnly
+            Domain: trimmedDomain.isEmpty ? "google.com" : trimmedDomain
         )
         dnsTesting = true
         dnsTestResult = nil
@@ -1035,7 +953,6 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
         defer { finishServerCommand() }
         if start {
             try await applyServerConfiguration(starting: true)
-            dataCapStopReported = false
         } else {
             try await stopRunningServer()
         }
@@ -1121,13 +1038,11 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             Mode: dnsForwardingMode, Endpoint: dnsEndpoint
         )
         let config = ServerConfiguration(
-            CellularOnly: cellularOnly, PrivateKey: server.private,
+            PrivateKey: server.private,
             Peers: peers.map { ServerPeer(PublicKey: $0.keys.public, IPv4: $0.ipv4, IPv6: $0.ipv6, PresharedKey: $0.presharedKey, BypassQoS: $0.bypassQoS ? true : nil) },
             WireGuardPort: wireGuardPort, WireGuardMTU: wireGuardMTU, DNSForwarding: dns,
             EnableWireGuard: true,
-            DataCapBytes: dataCapMB > 0 ? UInt64(dataCapMB) * 1_000_000 : nil,
-            DebugMode: requestedDebugMode,
-            IngressQoS: ingressQoS ? true : nil
+            DebugMode: requestedDebugMode
         )
         if mode == 2 {
             if starting {
@@ -1185,8 +1100,7 @@ final class ServerModel: NSObject, ObservableObject, @preconcurrency CLLocationM
             uploaded: wireGuardRunning ? peers.reduce(0) { $0 + $1.receivedBytes } : 0,
             downloaded: wireGuardRunning ? peers.reduce(0) { $0 + $1.sentBytes } : 0,
             connections: wireGuardMetrics.connections.count,
-            cellularOnly: cellularOnly,
-            cellularAvailable: cellularOnly ? cellularAvailable : nil,
+            cellularAvailable: cellularAvailable,
             runningSince: serverStartDate
         )
         liveActivity.sync(enabled: liveActivityEnabled, running: running, mode: mode, state: state)

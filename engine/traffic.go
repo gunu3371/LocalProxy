@@ -340,35 +340,7 @@ func (s *service) meterHost(clientIP, host string) (func(int64, int64), func()) 
 	return func(tx, rx int64) {
 		counter.add(tx, rx)
 		if tx > 0 || rx > 0 {
-			total := s.sessionBytes.Add(uint64(max(tx, 0)) + uint64(max(rx, 0)))
-			s.checkDataCap(total)
+			s.sessionBytes.Add(uint64(max(tx, 0)) + uint64(max(rx, 0)))
 		}
 	}, counter.release
-}
-
-func (s *service) checkDataCap(total uint64) {
-	if capBytes := s.dataCapBytes.Load(); capBytes == 0 || total < capBytes || s.dataCapReached.Load() {
-		return
-	}
-
-	// Recheck the limit while serialized with live configuration updates.
-	s.dataCapMu.Lock()
-	capBytes := s.dataCapBytes.Load()
-	total = s.sessionBytes.Load()
-	reached := capBytes > 0 && total >= capBytes && s.dataCapReached.CompareAndSwap(false, true)
-	s.dataCapMu.Unlock()
-	if !reached {
-		return
-	}
-
-	logf("WireGuard session data cap reached (%d/%d bytes); stopping WireGuard", total, capBytes)
-	// WireGuard waits for gateway workers during shutdown, including relays
-	// that can call this method.
-	go func() {
-		lifecycle.Lock()
-		defer lifecycle.Unlock()
-		if current == s && s.wg != nil && s.dataCapReached.Load() {
-			s.stopWireGuard()
-		}
-	}()
 }

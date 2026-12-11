@@ -146,16 +146,10 @@ private struct EgressBadge: View {
     let state: LocalProxyActivityAttributes.ContentState
 
     var body: some View {
-        if state.cellularOnly {
-            let ok = state.cellularAvailable ?? false
-            Label(ok ? "셀룰러" : "셀룰러 없음", systemImage: ok ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ok ? Color.primary : Color.orange)
-        } else {
-            Label("자동", systemImage: "arrow.triangle.branch")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-        }
+        let ok = state.cellularAvailable ?? false
+        Label(ok ? "셀룰러" : "셀룰러 없음", systemImage: ok ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ok ? Color.primary : Color.orange)
     }
 }
 

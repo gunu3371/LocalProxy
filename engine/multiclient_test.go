@@ -17,6 +17,7 @@ import (
 )
 
 func TestTwoWireGuardClients(t *testing.T) {
+	useHostTestEgress(t)
 	sp, spub := pair(t)
 	ap, apub := pair(t)
 	bp, bpub := pair(t)

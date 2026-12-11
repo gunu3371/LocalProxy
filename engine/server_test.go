@@ -52,7 +52,33 @@ func TestGatewayEndToEnd(t *testing.T) {
 	}
 }
 
+func openLocalTestUDP(ctx context.Context, ipv6 bool) (net.PacketConn, error) {
+	network, addr := "udp4", "0.0.0.0:0"
+	if ipv6 {
+		network, addr = "udp6", "[::]:0"
+	}
+	var lc net.ListenConfig
+	return lc.ListenPacket(ctx, network, addr)
+}
+
+func useHostTestUDP(t testing.TB) {
+	t.Helper()
+	prevUDP := testOpenUDPHook
+	testOpenUDPHook = openLocalTestUDP
+	t.Cleanup(func() { testOpenUDPHook = prevUDP })
+}
+
+func useHostTestEgress(t testing.TB) {
+	t.Helper()
+	prevDial := testDialHook
+	var d net.Dialer
+	testDialHook = d.DialContext
+	t.Cleanup(func() { testDialHook = prevDial })
+	useHostTestUDP(t)
+}
+
 func testGatewayEndToEnd(t *testing.T, mtu int) {
+	useHostTestEgress(t)
 	sp, spub := pair(t)
 	cp, cpub := pair(t)
 	wgport := freePort(t, "udp")

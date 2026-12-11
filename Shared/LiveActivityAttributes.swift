@@ -17,8 +17,7 @@ struct LocalProxyLiveState: Codable, Hashable {
     var uploaded: Int64
     var downloaded: Int64
     var connections: Int
-    var cellularOnly: Bool
-    /// nil when the cellular state is not relevant (automatic egress).
+    /// nil until the cellular path monitor reports its initial status.
     var cellularAvailable: Bool?
     /// Server start time. The timer counts from here, not from when the
     /// activity was created, so replacing the activity (8-hour cap) does not

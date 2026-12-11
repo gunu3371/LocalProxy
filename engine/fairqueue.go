@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"hash/maphash"
+	"math"
 	"net/netip"
 	"sync"
 	"time"
@@ -17,13 +19,80 @@ import (
 // bulk download filled it, so every other flow's SYN-ACKs, ACKs and DNS
 // replies waited behind (or were dropped after) a megabyte of one transfer's
 // data. fairEndpoint keeps one queue per flow and serves them with deficit
-// round robin, giving newly active (sparse) flows priority the way fq_codel
-// does. A flow that exceeds its share loses its own packets, so only the bulk
-// sender's congestion window backs off.
+// round robin plus RFC 8289 CoDel (and ECN CE marking when supported), giving
+// newly active (sparse) flows priority the way fq_codel does. A flow that
+// exceeds its share loses its own packets, so only the bulk sender's congestion
+// window backs off.
 const (
-	fairQueueFlowLimit = 256 // packets one flow may hold
-	fairQueueQuantum   = 1514
+	fairQueueFlowLimitMin   = 64  // minimum packets one flow may hold
+	fairQueueFlowLimitMax   = 768 // maximum burst packets one flow may borrow
+	fairQueueDefaultQuantum = 1514
+	fairQueueMinQuantum     = 256
+	codelTarget             = 5 * time.Millisecond
+	codelInterval           = 100 * time.Millisecond
 )
+
+type codelState struct {
+	firstAboveTime time.Time
+	dropNext       time.Time
+	count          uint32
+	lastCount      uint32
+	dropping       bool
+}
+
+func codelControlLaw(t time.Time, count uint32) time.Time {
+	if count == 0 {
+		count = 1
+	}
+	return t.Add(time.Duration(float64(codelInterval) / math.Sqrt(float64(count))))
+}
+
+// markPacketECN sets the IPv4/IPv6 ECN bits to CE (11) if the packet is
+// ECN-capable (ECT(0)=10 or ECT(1)=01), returning true when marked.
+func markPacketECN(pkt *stack.PacketBuffer) bool {
+	ip := pkt.NetworkHeader().Slice()
+	if len(ip) == 0 {
+		return false
+	}
+	switch pkt.NetworkProtocolNumber {
+	case header.IPv4ProtocolNumber:
+		if len(ip) < header.IPv4MinimumSize || ip[0]>>4 != 4 {
+			return false
+		}
+		tos := ip[1]
+		ecn := tos & 0x03
+		if ecn != 0x01 && ecn != 0x02 {
+			return false
+		}
+		newTos := tos | 0x03
+		oldWord := uint16(ip[0])<<8 | uint16(tos)
+		newWord := uint16(ip[0])<<8 | uint16(newTos)
+		ip[1] = newTos
+		// Incremental RFC 1624 checksum update for the modified 16-bit header word.
+		sum := uint32(^binary.BigEndian.Uint16(ip[10:12]))
+		sum += uint32(^oldWord) & 0xffff
+		sum += uint32(newWord)
+		for sum>>16 != 0 {
+			sum = (sum & 0xffff) + (sum >> 16)
+		}
+		binary.BigEndian.PutUint16(ip[10:12], ^uint16(sum))
+		return true
+	case header.IPv6ProtocolNumber:
+		if len(ip) < header.IPv6MinimumSize || ip[0]>>4 != 6 {
+			return false
+		}
+		// IPv6 Traffic Class spans low 4 bits of ip[0] and high 4 bits of ip[1];
+		// the 2 ECN bits are bits 4..5 of ip[1] (mask 0x30).
+		ecn := (ip[1] >> 4) & 0x03
+		if ecn != 0x01 && ecn != 0x02 {
+			return false
+		}
+		ip[1] |= 0x30
+		return true
+	default:
+		return false
+	}
+}
 
 type fairPacket struct {
 	pkt      *stack.PacketBuffer
@@ -37,6 +106,7 @@ type fairFlow struct {
 	deficit    int
 	listed     bool // on the new or old list
 	isNew      bool
+	codel      codelState
 	prev, next *fairFlow
 }
 
@@ -86,22 +156,27 @@ func (l *fairFlowList) popFront() *fairFlow {
 
 type fairEndpoint struct {
 	*channel.Endpoint
-	capacity int
-	seed     maphash.Seed
-	now      func() time.Time
-	profiler *latencyProfiler
+	capacity    int
+	baseQuantum int
+	seed        maphash.Seed
+	now         func() time.Time
+	profiler    *latencyProfiler
 
-	mu          sync.Mutex
-	flows       map[uint64]*fairFlow
-	newFlows    fairFlowList
-	oldFlows    fairFlowList
-	bypassPeers map[netip.Addr]struct{}
-	bypass      []fairPacket
-	bypassHead  int
-	bypassTurn  bool
-	queued      int
-	closed      bool
-	ready       chan struct{}
+	mu            sync.Mutex
+	flows         map[uint64]*fairFlow
+	nonEmptyFlows int
+	flowLimit     int
+	quantum       int
+	newFlows      fairFlowList
+	oldFlows      fairFlowList
+	bypassPeers   map[netip.Addr]struct{}
+	bypass        []fairPacket
+	bypassHead    int
+	bypassTurn    bool
+	bypassCodel   codelState
+	queued        int
+	closed        bool
+	ready         chan struct{}
 }
 
 func (e *fairEndpoint) setBypassPeers(addrs []netip.Addr) {
@@ -133,22 +208,86 @@ func (e *fairEndpoint) popBypass() fairPacket {
 		clear(e.bypass[n:])
 		e.bypass, e.bypassHead = e.bypass[:n], 0
 	}
+	e.refreshLimitsLocked()
 	return fp
 }
 
 var _ stack.LinkEndpoint = (*fairEndpoint)(nil)
 
 func newFairEndpoint(capacity int, mtu uint32) *fairEndpoint {
-	return &fairEndpoint{
+	baseQuantum := int(mtu)
+	if baseQuantum < fairQueueMinQuantum {
+		baseQuantum = fairQueueDefaultQuantum
+	}
+	e := &fairEndpoint{
 		// The embedded channel endpoint supplies attach/inject/MTU plumbing;
 		// its own queue is never written.
-		Endpoint: channel.New(1, mtu, ""),
-		capacity: capacity,
-		seed:     maphash.MakeSeed(),
-		now:      time.Now,
-		flows:    make(map[uint64]*fairFlow),
-		ready:    make(chan struct{}, 1),
+		Endpoint:    channel.New(1, mtu, ""),
+		capacity:    capacity,
+		baseQuantum: baseQuantum,
+		seed:        maphash.MakeSeed(),
+		now:         time.Now,
+		flows:       make(map[uint64]*fairFlow),
+		ready:       make(chan struct{}, 1),
 	}
+	e.refreshLimitsLocked()
+	return e
+}
+
+// refreshLimitsLocked updates the cached dynamic per-flow packet cap and DRR
+// refill quantum whenever the active flow count or bypass queue depth changes.
+// Caching keeps the per-packet steady-state hot path free of integer division.
+func (e *fairEndpoint) refreshLimitsLocked() {
+	active := e.nonEmptyFlows
+	if active < 1 {
+		active = 1
+	}
+	avail := e.capacity - e.bypassLen()
+	if avail < 0 {
+		avail = 0
+	}
+	budget := (avail * 3) / 4
+	if budget > fairQueueFlowLimitMax {
+		budget = fairQueueFlowLimitMax
+	}
+	limit := budget / active
+	if limit < fairQueueFlowLimitMin {
+		limit = fairQueueFlowLimitMin
+	}
+	e.flowLimit = limit
+
+	switch {
+	case e.nonEmptyFlows <= 1:
+		e.quantum = e.baseQuantum * 4
+	case e.nonEmptyFlows <= 2:
+		e.quantum = e.baseQuantum * 2
+	default:
+		e.quantum = e.baseQuantum
+	}
+}
+
+func (e *fairEndpoint) flowLimitLocked() int { return e.flowLimit }
+
+func (e *fairEndpoint) quantumLocked() int { return e.quantum }
+
+func (e *fairEndpoint) flowPushLocked(f *fairFlow, fp fairPacket) {
+	wasEmpty := f.len() == 0
+	f.pkts = append(f.pkts, fp)
+	e.queued++
+	if wasEmpty {
+		e.nonEmptyFlows++
+		e.refreshLimitsLocked()
+	}
+}
+
+func (e *fairEndpoint) flowPopLocked(f *fairFlow) fairPacket {
+	fp := f.pop()
+	e.queued--
+	if f.len() == 0 {
+		e.nonEmptyFlows--
+		e.refreshLimitsLocked()
+	}
+	return fp
 }
 
 func (e *fairEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
@@ -178,15 +317,14 @@ func (e *fairEndpoint) enqueueLocked(pkt *stack.PacketBuffer) bool {
 		if dst, ok := fairDstAddr(pkt); ok {
 			if _, bypass := e.bypassPeers[dst]; bypass {
 				if e.queued >= e.capacity {
-					if e.profiler != nil {
-						e.profiler.tunDropsCapacity.Add(1)
-					}
+					e.profiler.observeTunDropCapacity()
 					if !e.dropFromLongestLocked(nil) {
 						return false
 					}
 				}
 				e.bypass = append(e.bypass, fairPacket{pkt: pkt.IncRef(), enqueued: e.now()})
 				e.queued++
+				e.refreshLimitsLocked()
 				return true
 			}
 		}
@@ -197,16 +335,12 @@ func (e *fairEndpoint) enqueueLocked(pkt *stack.PacketBuffer) bool {
 		f = &fairFlow{key: key}
 		e.flows[key] = f
 	}
-	if f.len() >= fairQueueFlowLimit {
-		if e.profiler != nil {
-			e.profiler.tunDropsPerFlow.Add(1)
-		}
+	if f.len() >= e.flowLimit {
+		e.profiler.observeTunDropPerFlow()
 		return false
 	}
 	if e.queued >= e.capacity {
-		if e.profiler != nil {
-			e.profiler.tunDropsCapacity.Add(1)
-		}
+		e.profiler.observeTunDropCapacity()
 		if !e.dropFromLongestLocked(f) {
 			if !f.listed {
 				delete(e.flows, key)
@@ -214,10 +348,9 @@ func (e *fairEndpoint) enqueueLocked(pkt *stack.PacketBuffer) bool {
 			return false
 		}
 	}
-	f.pkts = append(f.pkts, fairPacket{pkt: pkt.IncRef(), enqueued: e.now()})
-	e.queued++
+	e.flowPushLocked(f, fairPacket{pkt: pkt.IncRef(), enqueued: e.now()})
 	if !f.listed {
-		f.listed, f.isNew, f.deficit = true, true, fairQueueQuantum
+		f.listed, f.isNew, f.deficit = true, true, e.baseQuantum
 		e.newFlows.pushBack(f)
 	}
 	return true
@@ -236,21 +369,119 @@ func (e *fairEndpoint) dropFromLongestLocked(incoming *fairFlow) bool {
 	if longest == nil || longest.len() == 0 || longest == incoming || (incoming != nil && longest.len() <= incoming.len()) {
 		return false
 	}
-	longest.pop().pkt.DecRef()
-	e.queued--
+	e.flowPopLocked(longest).pkt.DecRef()
 	return true
 }
 
+func (e *fairEndpoint) codelCheckSojourn(cs *codelState, enqueued, now time.Time, hasMore bool) bool {
+	sojourn := now.Sub(enqueued)
+	if e.profiler != nil {
+		e.profiler.tunQueueSojourn.record(sojourn)
+	}
+	if sojourn < codelTarget || !hasMore {
+		cs.firstAboveTime = time.Time{}
+		return false
+	}
+	if cs.firstAboveTime.IsZero() {
+		cs.firstAboveTime = now.Add(codelInterval)
+		return false
+	}
+	return !now.Before(cs.firstAboveTime)
+}
+
+// codelDequeueLocked implements RFC 8289 CoDel with ECN CE marking on a single
+// sub-queue (f != nil for a DRR flow, f == nil for the bypass queue) with zero
+// heap allocations on the hot path.
+func (e *fairEndpoint) codelDequeueLocked(cs *codelState, f *fairFlow, now time.Time) *stack.PacketBuffer {
+	var fp fairPacket
+	var hasMore bool
+	if f != nil {
+		fp = e.flowPopLocked(f)
+		hasMore = f.len() > 0
+	} else {
+		fp = e.popBypass()
+		e.queued--
+		hasMore = e.bypassLen() > 0
+	}
+	okToDrop := e.codelCheckSojourn(cs, fp.enqueued, now, hasMore)
+
+	if cs.dropping {
+		if !okToDrop {
+			cs.dropping = false
+			return fp.pkt
+		}
+		for !now.Before(cs.dropNext) && cs.dropping {
+			if markPacketECN(fp.pkt) {
+				e.profiler.observeTunECNMark()
+				cs.count++
+				cs.dropNext = codelControlLaw(cs.dropNext, cs.count)
+				return fp.pkt
+			}
+			fp.pkt.DecRef()
+			e.profiler.observeTunDropCoDel()
+			cs.count++
+			if !hasMore {
+				cs.dropping = false
+				return nil
+			}
+			if f != nil {
+				fp = e.flowPopLocked(f)
+				hasMore = f.len() > 0
+			} else {
+				fp = e.popBypass()
+				e.queued--
+				hasMore = e.bypassLen() > 0
+			}
+			if !e.codelCheckSojourn(cs, fp.enqueued, now, hasMore) {
+				cs.dropping = false
+				return fp.pkt
+			}
+			cs.dropNext = codelControlLaw(cs.dropNext, cs.count)
+		}
+		return fp.pkt
+	}
+
+	if okToDrop {
+		cs.dropping = true
+		delta := cs.count - cs.lastCount
+		cs.count = 1
+		if delta > 1 && !cs.dropNext.IsZero() && now.Sub(cs.dropNext) < 16*codelInterval {
+			cs.count = delta
+		}
+		cs.lastCount = cs.count
+		cs.dropNext = codelControlLaw(now, cs.count)
+		if markPacketECN(fp.pkt) {
+			e.profiler.observeTunECNMark()
+			return fp.pkt
+		}
+		fp.pkt.DecRef()
+		e.profiler.observeTunDropCoDel()
+		if !hasMore {
+			cs.dropping = false
+			return nil
+		}
+		if f != nil {
+			fp = e.flowPopLocked(f)
+			hasMore = f.len() > 0
+		} else {
+			fp = e.popBypass()
+			e.queued--
+			hasMore = e.bypassLen() > 0
+		}
+		_ = e.codelCheckSojourn(cs, fp.enqueued, now, hasMore)
+	}
+	return fp.pkt
+}
+
 func (e *fairEndpoint) dequeueLocked() *stack.PacketBuffer {
+	now := e.now()
 	for e.queued > 0 {
 		if e.newFlows.empty() && e.bypassLen() > 0 && (e.oldFlows.empty() || e.bypassTurn) {
 			e.bypassTurn = false
-			fp := e.popBypass()
-			e.queued--
-			if e.profiler != nil {
-				e.profiler.tunQueueSojourn.record(e.now().Sub(fp.enqueued))
+			if pkt := e.codelDequeueLocked(&e.bypassCodel, nil, now); pkt != nil {
+				return pkt
 			}
-			return fp.pkt
+			continue
 		}
 		list := &e.newFlows
 		if list.empty() {
@@ -262,7 +493,7 @@ func (e *fairEndpoint) dequeueLocked() *stack.PacketBuffer {
 		}
 		f := list.head
 		if f.deficit <= 0 {
-			f.deficit += fairQueueQuantum
+			f.deficit += e.quantum
 			list.popFront()
 			f.isNew = false
 			e.oldFlows.pushBack(f)
@@ -281,13 +512,12 @@ func (e *fairEndpoint) dequeueLocked() *stack.PacketBuffer {
 			}
 			continue
 		}
-		fp := f.pop()
-		e.queued--
-		if e.profiler != nil {
-			e.profiler.tunQueueSojourn.record(e.now().Sub(fp.enqueued))
+		pkt := e.codelDequeueLocked(&f.codel, f, now)
+		if pkt == nil {
+			continue
 		}
-		f.deficit -= fp.pkt.Size()
-		return fp.pkt
+		f.deficit -= pkt.Size()
+		return pkt
 	}
 	// Nothing queued: forget idle flows so the map stays small.
 	for _, list := range []*fairFlowList{&e.newFlows, &e.oldFlows} {
@@ -297,6 +527,8 @@ func (e *fairEndpoint) dequeueLocked() *stack.PacketBuffer {
 			delete(e.flows, f.key)
 		}
 	}
+	e.bypassCodel.dropping = false
+	e.bypassCodel.firstAboveTime = time.Time{}
 	return nil
 }
 
@@ -307,18 +539,39 @@ func (e *fairEndpoint) Read() *stack.PacketBuffer {
 }
 
 func (e *fairEndpoint) ReadContext(ctx context.Context) *stack.PacketBuffer {
+	var one [1]*stack.PacketBuffer
+	if e.ReadBatchContext(ctx, one[:]) == 0 {
+		return nil
+	}
+	return one[0]
+}
+
+// ReadBatchContext blocks until at least one packet is available (or ctx/endpoint
+// closes), then drains up to len(dst) queued packets under a single mutex lock.
+func (e *fairEndpoint) ReadBatchContext(ctx context.Context, dst []*stack.PacketBuffer) int {
+	if len(dst) == 0 {
+		return 0
+	}
 	for {
 		e.mu.Lock()
-		p := e.dequeueLocked()
+		n := 0
+		for n < len(dst) {
+			p := e.dequeueLocked()
+			if p == nil {
+				break
+			}
+			dst[n] = p
+			n++
+		}
 		closed := e.closed
 		e.mu.Unlock()
-		if p != nil || closed {
-			return p
+		if n > 0 || closed {
+			return n
 		}
 		select {
 		case <-e.ready:
 		case <-ctx.Done():
-			return nil
+			return 0
 		}
 	}
 }
