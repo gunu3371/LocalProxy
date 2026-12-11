@@ -2,7 +2,7 @@
 
 같은 공유기 Wi-Fi(또는 개인용 핫스팟·USB 테더링)에서 WireGuard 트래픽을 받아, 모든 외부 TCP·UDP·ICMP 연결을 **iPhone 셀룰러 전용**으로 중계하는 iOS 사용자 공간 WireGuard 서버입니다.
 
-SwiftUI 앱, 위젯(Live Activity), 실험용 Network Extension, Go 네트워크 엔진(`wireguard-go` + `gVisor` netstack)으로 구성되어 있습니다. 무음 오디오 트릭은 사용하지 않으며, 실기기 검증 기준과 로드맵은 [ROADMAP.md](ROADMAP.md)를 참고하세요.
+SwiftUI 앱, 위젯(Live Activity), 실험용 Network Extension, Go 네트워크 엔진(`wireguard-go` + `gVisor` netstack)으로 구성되어 있으며 무음 오디오 트릭은 사용하지 않습니다.
 
 ---
 
@@ -174,7 +174,7 @@ scripts/traffic-test.sh --matrix    # good-5g / lte / congested-lte
 LP_DOWN_MBPS=10 LP_BUFFER_MS=1000 LP_BULK=8 LP_DNS=plain scripts/traffic-test.sh
 ```
 
-상세 설정과 결과는 [docs/traffic-test.md](docs/traffic-test.md) 및 [docs/wireguard-optimization.md](docs/wireguard-optimization.md)를 참고하세요.
+상세 설정과 시나리오는 [docs/traffic-test.md](docs/traffic-test.md)를 참고하세요.
 
 ---
 

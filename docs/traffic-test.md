@@ -107,7 +107,7 @@ load   dns              80      0     520.3     ...
 
 판단 기준 예:
 
-- `load`의 dns/connect가 `idle` 대비 크게 늘고 carrier queue max가 버퍼 크기에 붙어 있으면 → 통신사 큐 버퍼블로트(엔진 바깥). QoS(ingress shaping) 대상.
+- `load`의 dns/connect가 `idle` 대비 크게 늘고 carrier queue max가 버퍼 크기에 붙어 있으면 → 통신사 큐 버퍼블로트(엔진 바깥).
 - tunnel queue max가 크고 small_total이 느린데 carrier queue는 여유 → 엔진 내부 큐 문제.
 - connect/churn 최대가 정확히 ~15 s, ~7 s, ~3 s 같은 SYN 재전송 경계 → 연결 요청이 어딘가에서 무시됨.
 
@@ -115,8 +115,7 @@ load   dns              80      0     520.3     ...
 
 | 시나리오 | 관찰 | 조치 |
 |---|---|---|
-| congested-lte, 다운로드 4개 | 개선 전: DNS p50 416.8 ms · p95 4199.8 ms(실패 1건), small_total p95 9129.2 ms, 하향 드롭 1,040건 | `qos.go` 128 KiB 초과 대용량 TCP 다운로드 RTT 기반 수신 페이싱 + `network_apple.go` 셀룰러 BSD TCP `SO_RCVBUF` 64 KiB 제한 적용 → DNS 실패 0건, p50 286.0 ms · p95 1515.5 ms, small_total p95 2680.3 ms, 하향 드롭 5건 (LTE 20 Mbps 기준 DNS p95 587.3 ms → 122.3 ms, 통신사 큐 500 ms → 102 ms, 드롭 0건; 대용량 처리량 83% → 55% / 78% → 41% 트레이드오프) |
-| DoH 연결 하나가 응답 없음 | 1 s 뒤 두 번째 연결로 hedge, 1.0 s에 응답 | `dns.go` DoH 이중 연결·hedge·ping 헬스체크 |
+| DoH 연결 하나가 응답 없음 | 500 ms 뒤 두 번째 연결로 hedge | `dns.go` DoH 공인 IP 캐시·유휴 재시도·500 ms hedge·ping 헬스체크 |
 | `LP_CHURN=60`, 부하 없음 | 새 연결 약 1%가 정확히 ~15 s 멈춤(엔진 dial은 모두 130 ms 이하) | gVisor TIME_WAIT 포트 재사용 문제 → `gatewayTimeWait` 15 s → 1 s. 최대 15,088 ms → 97 ms |
 | `LP_OUTAGE_S=20` + churn | 복구 후 DNS 0.36 s, 새 연결 0.53 s. 차단 중 dial in flight 554(> 512) | 엔진이 끊긴 상태에 갇히는 현상은 재현 안 됨 |
 

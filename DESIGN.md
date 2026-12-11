@@ -1,3 +1,0 @@
-# LocalProxy interface
-
-Native iOS Operate screen, confirmed Korean system style. SwiftUI NavigationStack and inset grouped Form. Semantic system backgrounds and foregrounds, system blue action tint, SF text styles and SF Symbols. Large navigation title; title2 server status; body settings and addresses; caption monospaced diagnostic text. System sheet, alert, picker and file exporter. Minimum primary action height 44 pt. Dynamic Type and light/dark use system behavior. No custom animation, gradients, decorative imagery or fixed-width containers. State must derive from engine/VPN status. Experimental background behavior is labeled at its control.
